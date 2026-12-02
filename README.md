@@ -40,3 +40,11 @@ command. See [packaging and staging](docs/PACKAGING.md) or
 [دليل التحزيم والتجهيز](docs/PACKAGING.ar.md). Node.js 24+ is required by the
 launcher; Python 3.11+ is required for packaging and staging. Real Core
 artifact validation and release authorization remain outstanding.
+
+## Local CLI selection (preview)
+
+Use [the lifecycle guide](docs/LIFECYCLE.md) or [الدليل العربي](docs/LIFECYCLE.ar.md)
+for private activation, switching, rollback and explicit invocation. The helper
+revalidates staged bytes against an independently approved archive before
+selection, stores active/previous metadata atomically, and never modifies a
+Core deployment or global PATH. It is not a release authorization service.
