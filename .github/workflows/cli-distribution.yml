@@ -1,0 +1,27 @@
+name: CLI distribution checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, feat/cli-distribution-contract]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.3'
+      - name: Validate packaging and launcher fixtures
+        run: |
+          test "$(node --version)" = 'v24.22.3'
+          python3 -B -m unittest discover -s tests -v

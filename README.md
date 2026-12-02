@@ -30,3 +30,13 @@ Proposed MIT license: see [LICENSE.proposed](LICENSE.proposed). Adoption and pub
 See the [English delivery and acceptance contract](docs/DELIVERY.md) and
 [عقد التوزيع بالعربية](docs/DELIVERY.ar.md). These describe a proposed,
 version-pinned distribution built by Core, not a published CLI.
+
+## Packaging and local staging (preview)
+
+The standard-library Python helper packages an independently built Core CLI
+and stages a locally supplied archive with an independently approved digest.
+It does not publish, download, or execute an artifact, nor activate a global
+command. See [packaging and staging](docs/PACKAGING.md) or
+[دليل التحزيم والتجهيز](docs/PACKAGING.ar.md). Node.js 24+ is required by the
+launcher; Python 3.11+ is required for packaging and staging. Real Core
+artifact validation and release authorization remain outstanding.
