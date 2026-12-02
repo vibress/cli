@@ -48,3 +48,7 @@ for private activation, switching, rollback and explicit invocation. The helper
 revalidates staged bytes against an independently approved archive before
 selection, stores active/previous metadata atomically, and never modifies a
 Core deployment or global PATH. It is not a release authorization service.
+
+## Explicit version smoke test (preview)
+
+Before activation, use the [smoke test](docs/SMOKE.md) ([العربية](docs/SMOKE.ar.md)) to check an independently approved staged CLI without selecting it. Actual artifact and clean-host acceptance remain required.
