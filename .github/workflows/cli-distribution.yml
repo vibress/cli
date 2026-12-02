@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, feat/cli-distribution-contract]
+    branches: [main, feat/cli-distribution-contract, feat/verified-cli-smoke]
   workflow_dispatch:
 
 permissions:
