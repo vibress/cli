@@ -13,3 +13,12 @@ A published CLI must be bound to an authorized Core revision and supported deplo
 Check fresh installation of the CLI distribution on a clean environment, version/help/exit codes, all supported commands, upgrade compatibility, destructive confirmations and secret redaction. Verify real release artifacts on both Linux architectures, with macOS support only if demonstrated. Public package publishing and signing are separately authorized.
 
 No executable or npm release is supplied by this foundation.
+
+## Initial delivery direction
+
+Prefer a versioned Core-built archive containing the compiled CLI and its
+package metadata, with a thin launcher that invokes the actual entrypoint.
+Do not bundle or download a separate Node.js runtime in the initial slice.
+See [delivery and acceptance](DELIVERY.md) and [العربية](DELIVERY.ar.md).
+The artifact format and signature binding require agreement with the Core
+release owner before implementation of public distribution.

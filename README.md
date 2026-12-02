@@ -24,3 +24,9 @@ No download URL, package name, install command or compatibility claim is adverti
 ## License
 
 Proposed MIT license: see [LICENSE.proposed](LICENSE.proposed). Adoption and publication require the repository owner's decision.
+
+## Operator distribution design
+
+See the [English delivery and acceptance contract](docs/DELIVERY.md) and
+[عقد التوزيع بالعربية](docs/DELIVERY.ar.md). These describe a proposed,
+version-pinned distribution built by Core, not a published CLI.
