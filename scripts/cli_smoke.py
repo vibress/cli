@@ -1,11 +1,15 @@
 """Explicit smoke test of a verified CLI; no deployment operations or selection."""
 import argparse
 from pathlib import Path
+import os
 import platform
 import re
+import selectors
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import json
 
 import cli_distribution as dist
@@ -13,6 +17,7 @@ import cli_lifecycle as life
 
 HOST_ARCH = {'x86_64': 'x64', 'aarch64': 'arm64'}
 MAX_REPORT = 4096
+PROBE_TIMEOUT = 15
 
 
 def validate_report(raw, version, arch):
@@ -27,6 +32,50 @@ def validate_report(raw, version, arch):
     return report
 
 
+def probe(command, *, cwd, timeout=PROBE_TIMEOUT):
+    """Bound captured stdout and use a single deadline for reading and exit."""
+    # Keep only the trusted runtime search path. Do not inherit interpreter
+    # injection variables, operator credentials, or the user's home directory.
+    env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': cwd,
+           'TMPDIR': cwd, 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return seconds
+
+    with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as child:
+        try:
+            output = bytearray()
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    if not selector.select(remaining()):
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    # Read at most one byte beyond the limit to distinguish
+                    # exact-limit output from an oversized report.
+                    chunk = os.read(child.stdout.fileno(), MAX_REPORT + 1 - len(output))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    dist.require(len(output) <= MAX_REPORT, 'Oversized CLI version output')
+            code = child.wait(timeout=remaining())
+            return subprocess.CompletedProcess(command, code, bytes(output))
+        except BaseException:
+            # The unreaped child owns this new process group. Terminate the
+            # probe and any ordinary descendants on timeout/error. Not a sandbox.
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise
+
+
 def smoke(root, name, archive, version, revision, pin):
     """Reverify bytes before running only the approved CLI's version command."""
     arch = HOST_ARCH.get(platform.machine())
@@ -38,9 +87,8 @@ def smoke(root, name, archive, version, revision, pin):
         # The approved code and local runtime/environment are trusted; not a sandbox.
         with tempfile.TemporaryDirectory(prefix='.smoke-', dir=root) as cwd:
             try:
-                result = subprocess.run([str(launcher), 'version', '--json', '--dir', cwd],
-                                        cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        timeout=15, check=False)
+                result = probe([str(launcher), 'version', '--json', '--dir', cwd],
+                               cwd=cwd, timeout=PROBE_TIMEOUT)
             except subprocess.TimeoutExpired as error:
                 raise ValueError('CLI version probe timed out') from error
         dist.require(result.returncode == 0, 'CLI version probe failed')
