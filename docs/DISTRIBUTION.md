@@ -22,3 +22,8 @@ Do not bundle or download a separate Node.js runtime in the initial slice.
 See [delivery and acceptance](DELIVERY.md) and [العربية](DELIVERY.ar.md).
 The artifact format and signature binding require agreement with the Core
 release owner before implementation of public distribution.
+
+## Stripe-free deployment compatibility & Core packaging authority
+
+- **Single Core implementation & packaging authority:** `packages/cli` and `scripts/package-cli.py` in Core (`vibress/vibress`) remain the sole authoritative CLI implementation and deterministic archive builder until the publication freeze is explicitly lifted. Core's `package.json` and `packages/cli/package.json` versions must match the exact release tag (for example, `1.2.0-rc.2` for `v1.2.0-rc.2`) before cutting a signed release.
+- **Stripe-free installation compatibility:** Operator CLI workflows (`version`, `doctor`, `status`, `backup`, `restore`, `update`) operate against standard Stripe-free Core installations without requiring or injecting synthetic Stripe credentials (`STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET`).
