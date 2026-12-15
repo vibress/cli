@@ -1,6 +1,10 @@
 # CLI distribution contract — proposed
 
-The Core [CLI package](https://github.com/vibress/vibress/blob/32eafda0399baa9ba8ba63ce19ca1f2a0d0c7ebc/packages/cli/package.json) is currently named `@vibress/cli`, version `1.2.0`, `private: true`, with `vibress` as the binary entrypoint. This is candidate metadata, not an available package. The package implementation stays in Core.
+The Core [CLI package](https://github.com/vibress/vibress/blob/32eafda0399baa9ba8ba63ce19ca1f2a0d0c7ebc/packages/cli/package.json) is named `@vibress/cli`, `private: true`, with `vibress` as the binary entrypoint. The current early-development Core alignment target is version `0.2.0` (historical pinned reference above used `1.2.0` candidate metadata). This is candidate metadata, not an available package. The package implementation stays in Core.
+
+## SemVer reset from legacy `1.2.0-rc.*`
+
+Core and `@vibress/cli` intentionally reset from legacy pre-GA `1.2.0-rc.*` candidate versioning to the `0.x` early-development SemVer line (`0.2.0`). Historical published releases (such as `v1.1.0` and `v1.2.0-rc.1`) remain immutable historical records and must not be re-labeled or disguised as `0.2.0`. Because standard SemVer sorters consider `1.x` numerically greater than `0.2.0`, tooling and operators must pin explicit versions and digests rather than relying on unpinned "latest" SemVer auto-selection. Public publication remains frozen until explicitly authorized.
 
 ## Distribution decisions
 
@@ -25,5 +29,5 @@ release owner before implementation of public distribution.
 
 ## Stripe-free deployment compatibility & Core packaging authority
 
-- **Single Core implementation & packaging authority:** `packages/cli` and `scripts/package-cli.py` in Core (`vibress/vibress`) remain the sole authoritative CLI implementation and deterministic archive builder until the publication freeze is explicitly lifted. Core's `package.json` and `packages/cli/package.json` versions must match the exact release tag (for example, `1.2.0-rc.2` for `v1.2.0-rc.2`) before cutting a signed release.
+- **Single Core implementation & packaging authority:** `packages/cli` and `scripts/package-cli.py` in Core (`vibress/vibress`) remain the sole authoritative CLI implementation and deterministic archive builder until the publication freeze is explicitly lifted. Core's `package.json` and `packages/cli/package.json` versions must match the exact release tag (for example, `0.2.0` for `v0.2.0`; legacy pre-reset candidates used `1.2.0-rc.*`) before cutting a signed release.
 - **Stripe-free installation compatibility:** Operator CLI workflows (`version`, `doctor`, `status`, `backup`, `restore`, `update`) operate against standard Stripe-free Core installations without requiring or injecting synthetic Stripe credentials (`STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET`).
