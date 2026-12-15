@@ -84,7 +84,7 @@ test('compiled CLI entrypoint emits version JSON on ordinary, spaced, #, %, and 
         encoding: 'utf8',
       });
       const parsed = JSON.parse(stdout);
-      assert.equal(parsed.version, '1.2.0');
+      assert.equal(parsed.version, '0.2.0');
       assert.ok(typeof parsed.node === 'string' && parsed.node.startsWith('v'));
       assert.equal(parsed.platform, process.platform);
       assert.equal(parsed.arch, process.arch);

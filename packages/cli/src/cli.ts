@@ -17,7 +17,7 @@ export const EXIT_PREFLIGHT = 4;
 
 const SECRET_KEY_RE = /(PASSWORD|SECRET|KEY|TOKEN|PASS|ACCESS_KEY_ID|PRIVATE_KEY|CREDENTIAL)/i;
 const URL_CRED_KEY_RE = /(DATABASE_URL|REDIS_URL|URL|URI|DSN)$/i;
-const CLI_VERSION = '1.2.0';
+const CLI_VERSION = '0.2.0';
 
 function maskSecret(key: string, value: string): string {
   if (URL_CRED_KEY_RE.test(key)) {
