@@ -49,6 +49,82 @@ test('destructive commands require --yes', () => {
   }
 });
 
+test('rollback selects latest database backup (never content .tar.gz) and wires manifest/content', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-rb-'));
+  const backups = path.join(dir, 'backups');
+  const scripts = path.join(dir, 'scripts');
+  const argsFile = path.join(dir, 'restore-args.txt');
+  fs.mkdirSync(backups, { recursive: true });
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(path.join(scripts, 'restore.sh'), `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${argsFile}"\n`, { mode: 0o755 });
+  // Coexisting older DB, newer DB, and content/S3 tarballs (lexicographically > vibress_backup_)
+  fs.writeFileSync(path.join(backups, 'vibress_backup_20261220_010000.sql.gz'), 'old-db');
+  fs.writeFileSync(path.join(backups, 'vibress_backup_20261221_020000.sql.gz'), 'new-db');
+  fs.writeFileSync(path.join(backups, 'vibress_content_20261221_020000.tar.gz'), 'content');
+  fs.writeFileSync(path.join(backups, 'vibress_s3_20261221_020000.tar.gz'), 's3');
+  fs.writeFileSync(
+    path.join(backups, 'vibress_backup_manifest_20261221_020000.json'),
+    JSON.stringify({ content: { backedUp: true, file: 'vibress_content_20261221_020000.tar.gz' } }),
+  );
+  try {
+    assert.equal(runCli(['rollback', '--yes', '--dir', dir]), EXIT_OK);
+    const lines = fs.readFileSync(argsFile, 'utf8').trim().split('\n');
+    assert.equal(lines[0], path.join(backups, 'vibress_backup_20261221_020000.sql.gz'));
+    assert.ok(lines.includes('--confirm'));
+    assert.ok(lines.includes('--manifest'));
+    assert.ok(lines.includes(path.join(backups, 'vibress_backup_manifest_20261221_020000.json')));
+    assert.ok(lines.includes('--with-content'));
+    assert.ok(lines.includes(path.join(backups, 'vibress_content_20261221_020000.tar.gz')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('rollback rejects content-only backups, empty backups, and missing manifest-declared content', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-rb-err-'));
+  const backups = path.join(dir, 'backups');
+  const scripts = path.join(dir, 'scripts');
+  fs.mkdirSync(backups, { recursive: true });
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(path.join(scripts, 'restore.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  try {
+    // Empty backups dir
+    assert.equal(runCli(['rollback', '--yes', '--dir', dir]), 1);
+    // Only content archive present
+    fs.writeFileSync(path.join(backups, 'vibress_content_20261221_020000.tar.gz'), 'content');
+    assert.equal(runCli(['rollback', '--yes', '--dir', dir]), 1);
+    // DB archive with manifest claiming content backedUp=true but missing content tarball
+    fs.rmSync(path.join(backups, 'vibress_content_20261221_020000.tar.gz'));
+    fs.writeFileSync(path.join(backups, 'vibress_backup_20261221_020000.sql.gz'), 'db');
+    fs.writeFileSync(
+      path.join(backups, 'vibress_backup_manifest_20261221_020000.json'),
+      JSON.stringify({ content: { backedUp: true, file: 'vibress_content_20261221_020000.tar.gz' } }),
+    );
+    assert.equal(runCli(['rollback', '--yes', '--dir', dir]), 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('update passes install .env to pre-update backup script and aborts on backup failure', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-upd-'));
+  const scripts = path.join(dir, 'scripts');
+  const outFile = path.join(dir, 'backup-env.txt');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.env'), 'BACKUP_SIGNING_KEY=test-update-signing-key\n', { mode: 0o600 });
+  fs.writeFileSync(
+    path.join(scripts, 'backup.sh'),
+    `#!/usr/bin/env bash\nprintf '%s' "\${BACKUP_SIGNING_KEY:-MISSING}" > "${outFile}"\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  try {
+    assert.equal(runCli(['update', '--dir', dir]), 1);
+    assert.equal(fs.readFileSync(outFile, 'utf8'), 'test-update-signing-key');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('concurrent operation lock prevents overlapping mutations', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-lock-'));
   const lock = acquireOperationLock(dir, 'test-hold');
