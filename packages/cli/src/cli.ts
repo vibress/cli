@@ -273,13 +273,36 @@ export function runCli(argv: string[]): number {
           if (!fs.existsSync(backupDir)) throw new Error('No backups directory found for rollback');
           const archives = fs
             .readdirSync(backupDir)
-            .filter((f) => f.endsWith('.sql.gz') || f.endsWith('.tar.gz'))
+            .filter((f) => f.endsWith('.sql.gz') && !f.startsWith('vibress_content_') && !f.startsWith('vibress_s3_'))
             .sort()
             .reverse();
           const latestArchive = archives[0];
-          if (!latestArchive) throw new Error('No backup archive available for rollback');
+          if (!latestArchive) throw new Error('No database backup archive (.sql.gz) available for rollback');
+          const restoreArgs = [path.join(backupDir, latestArchive)];
+          const tsMatch = /^vibress_backup_(\d{8}_\d{6})\.sql\.gz$/.exec(latestArchive);
+          if (tsMatch) {
+            const manifestPath = path.join(backupDir, `vibress_backup_manifest_${tsMatch[1]}.json`);
+            if (fs.existsSync(manifestPath)) {
+              restoreArgs.push('--manifest', manifestPath);
+              const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+                content?: { backedUp?: boolean; file?: string };
+              };
+              if (manifest.content?.backedUp) {
+                const contentFile = manifest.content.file;
+                if (typeof contentFile !== 'string' || !contentFile || path.basename(contentFile) !== contentFile) {
+                  throw new Error('Backup manifest references an invalid content archive name');
+                }
+                const contentPath = path.join(backupDir, contentFile);
+                if (!fs.existsSync(contentPath)) {
+                  throw new Error(`Backup manifest references missing content archive: ${contentFile}`);
+                }
+                restoreArgs.push('--with-content', contentPath);
+              }
+            }
+          }
+          restoreArgs.push('--confirm');
           const script = path.join(installDir, 'scripts', 'restore.sh');
-          execFileSync('bash', [script, path.join(backupDir, latestArchive), '--confirm'], {
+          execFileSync('bash', [script, ...restoreArgs], {
             cwd: installDir,
             env: loadInstallEnv(installDir),
             stdio: 'inherit',
@@ -291,7 +314,11 @@ export function runCli(argv: string[]): number {
         return withLock(installDir, 'update', () => {
           const backupScript = path.join(installDir, 'scripts', 'backup.sh');
           if (fs.existsSync(backupScript)) {
-            execFileSync('bash', [backupScript], { cwd: installDir, stdio: 'inherit' });
+            execFileSync('bash', [backupScript], {
+              cwd: installDir,
+              env: loadInstallEnv(installDir),
+              stdio: 'inherit',
+            });
           }
           if (runCompose(installDir, ['pull']) !== 0) return EXIT_ERROR;
           if (runCompose(installDir, ['up', '-d']) !== 0) return EXIT_ERROR;
