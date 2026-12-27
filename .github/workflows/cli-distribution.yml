@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, feat/cli-distribution-contract, feat/verified-cli-smoke, feat/bounded-cli-smoke]
+    branches: [main, feat/cli-distribution-contract, feat/verified-cli-smoke, feat/bounded-cli-smoke, feat/official-npm-cli-distribution]
   workflow_dispatch:
 
 permissions:
@@ -35,3 +35,117 @@ jobs:
           python3 -B -m unittest discover -s tests -v
       - name: Dry-run npm tarball contents
         run: (cd packages/cli && npm pack --dry-run)
+
+  tarball-acceptance:
+    name: Tarball acceptance (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.3'
+      - name: Build and pack @vibress/cli tarball
+        run: |
+          npm ci
+          npm run build
+          mkdir -p "$RUNNER_TEMP/vibress-pkg"
+          (cd packages/cli && npm pack --pack-destination "$RUNNER_TEMP/vibress-pkg")
+          TARBALL="$(find "$RUNNER_TEMP/vibress-pkg" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          tar -tzf "$TARBALL" | sort | tee "$RUNNER_TEMP/tarball-contents.txt"
+          sha256sum "$TARBALL"
+      - name: Verify tarball inventory, global install, npx, EN/AR, and fail-closed checks
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf -- "$WORK"' EXIT INT TERM
+          TARBALL="$(find "$RUNNER_TEMP/vibress-pkg" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          PREFIX="$WORK/global"
+          mkdir -p "$PREFIX"
+          npm install -g --prefix "$PREFIX" "$TARBALL" >/dev/null
+          export PATH="$PREFIX/bin:$PATH"
+
+          echo "Runner arch: $(uname -m) | Node: $(node --version)"
+          # 1. Verify required files and no dev/secret leaks in tarball
+          for req in package/LICENSE package/README.md package/package.json package/releases.json \
+            package/dist/cli.js package/dist/doctor.js package/dist/i18n.js package/dist/lock.js \
+            package/installer/VENDORED_FROM.json package/installer/bin/vibress-preflight \
+            package/installer/bin/vibress-fetch-release package/installer/bin/vibress-prepare-install \
+            package/installer/scripts/prepare_bootstrap.py; do
+            grep -qx "$req" "$RUNNER_TEMP/tarball-contents.txt"
+          done
+          ! grep -E '(^package/src/|\.test\.|\.ts$|\.env|NPM_TOKEN)' "$RUNNER_TEMP/tarball-contents.txt"
+
+          # 2. Verify global binary & npx execution
+          vibress --version
+          vibress -v
+          vibress version --json
+          npx --yes --package "$TARBALL" vibress version --json >/dev/null
+
+          # 3. Verify EN & AR help and Arabic spaced path setup + secret masking
+          vibress --help | head -n 5
+          vibress --help --lang ar | head -n 5
+          SITE="$WORK/مسار عربي/site"
+          vibress setup --dir "$SITE" --site-url https://example.org --json >/dev/null
+          test "$(stat -c '%a' "$SITE/.env")" = "600"
+          vibress config validate --dir "$SITE" --json >/dev/null
+          vibress config get POSTGRES_PASSWORD --dir "$SITE" --json | grep -q '\*\*\*\*\*\*\*\*'
+          vibress doctor --dir "$SITE" --lang ar --json >/dev/null || test $? -eq 4
+
+          # 4. Verify fail-closed destructive commands without --yes
+          for cmd in "uninstall --dir $SITE" "restore backup.sql.gz --dir $SITE" "rollback --dir $SITE"; do
+            set +e
+            # shellcheck disable=SC2086
+            vibress $cmd >/dev/null 2>&1
+            RC=$?
+            set -e
+            test "$RC" -eq 2
+          done
+
+          # 5. Verify fail-closed release selection (no legacy/unapproved/latest/partial pins)
+          for bad in \
+            "install --dir $WORK/bad1 --version latest --non-interactive" \
+            "install --dir $WORK/bad2 --version 1.2.0-rc.1 --non-interactive" \
+            "install --dir $WORK/bad3 --version 9.9.9 --non-interactive" \
+            "install --dir $WORK/bad4 --version 0.2.1 --revision $(printf 'a%.0s' {1..40}) --non-interactive"; do
+            set +e
+            # shellcheck disable=SC2086
+            vibress $bad >/dev/null 2>&1
+            RC=$?
+            set -e
+            test "$RC" -eq 2
+          done
+
+          # 6. Verify vendored installer integrity check catches tampering
+          PKG_INST="$PREFIX/lib/node_modules/@vibress/cli/installer/bin/vibress-prepare-install"
+          BACKUP_INST="$WORK/orig-prepare-install"
+          cp "$PKG_INST" "$BACKUP_INST"
+          printf '# tampered\n' >> "$PKG_INST"
+          set +e
+          vibress install --dir "$WORK/tampered" --version 0.2.1 --non-interactive >/dev/null 2>&1
+          RC=$?
+          set -e
+          cp "$BACKUP_INST" "$PKG_INST"
+          test "$RC" -eq 4
+
+          # 7. Verify Mode A backward compatibility with local scripts/install.sh
+          LOCAL_SITE="$WORK/local-compat"
+          mkdir -p "$LOCAL_SITE/scripts"
+          printf '#!/usr/bin/env bash\necho "LOCAL_OK:$*"\n' > "$LOCAL_SITE/scripts/install.sh"
+          chmod +x "$LOCAL_SITE/scripts/install.sh"
+          vibress install --dir "$LOCAL_SITE" --non-interactive --site-url https://example.org | grep -q 'LOCAL_OK'
+
+          # 8. Verify failed install leaves no .vibress.lock behind
+          test ! -e "$WORK/tampered/.vibress.lock"
+          echo "ACCEPTANCE_PASS: ${{ matrix.arch }}"

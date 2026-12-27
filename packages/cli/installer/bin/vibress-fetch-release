@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Stage an exact, authorized release; never extract or execute downloaded code.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+version='' revision='' descriptor_pin='' parent='' lang=en
+usage() {
+  cat <<'HELP'
+Usage: bash bin/vibress-fetch-release --version X.Y.Z --revision SHA40
+       --descriptor-sha256 SHA256 --output-parent /existing/private/directory
+       [--lang en|ar]
+Requires an independently authenticated owner-approved release record.
+Downloads and verifies release metadata and archive; never installs or extracts.
+Exit codes: 0 staged; 1 verification/download failed; 2 usage; 4 prerequisites.
+HELP
+}
+invalid() { printf '%s\n' 'Invalid arguments. See --help.' >&2; exit 2; }
+fail() { printf 'Release staging failed: %s\n' "$1" >&2; exit 1; }
+while (($#)); do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --version|--revision|--descriptor-sha256|--output-parent|--lang)
+      (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || invalid
+      case "$1" in
+        --version) [[ -z "$version" ]] || invalid; version=$2 ;;
+        --revision) [[ -z "$revision" ]] || invalid; revision=$2 ;;
+        --descriptor-sha256) [[ -z "$descriptor_pin" ]] || invalid; descriptor_pin=$2 ;;
+        --output-parent) [[ -z "$parent" ]] || invalid; parent=$2 ;;
+        --lang) lang=$2 ;;
+      esac
+      shift 2 ;;
+    *) invalid ;;
+  esac
+done
+[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#version} -le 40 ]] || invalid
+[[ "$revision" =~ ^[0-9a-f]{40}$ && "$descriptor_pin" =~ ^[0-9a-f]{64}$ ]] || invalid
+[[ "$parent" == /* && ! "$parent" =~ [[:cntrl:]] && "$lang" =~ ^(en|ar)$ ]] || invalid
+for tool in curl cosign jq sha256sum mktemp rm wc chmod stat awk; do
+  command -v "$tool" >/dev/null 2>&1 || { printf 'Missing prerequisite: %s\n' "$tool" >&2; exit 4; }
+done
+# Validate supported Cosign version range (v2.x and v3.x). Fail closed on
+# unsupported or unparseable versions with an actionable error.
+cosign_version_out=$(cosign version 2>/dev/null || true)
+cosign_git_ver=$(printf '%s\n' "$cosign_version_out" | awk '/^GitVersion:/ {print $2; exit}')
+if [[ "$cosign_git_ver" =~ ^v(2|3)\.[0-9]+\.[0-9]+([+-].*)?$ ]]; then
+  cosign_major="${BASH_REMATCH[1]}"
+else
+  printf 'Unsupported cosign version (%s). Supported versions: v2.x (tested v2.6.1) and v3.x (tested v3.1.5).\n' "${cosign_git_ver:-unknown}" >&2
+  exit 4
+fi
+cosign_verify_flags=()
+if (( cosign_major >= 3 )); then
+  cosign_verify_flags+=(--new-bundle-format=false)
+fi
+# The caller must control the parent and its ancestors. Require a private,
+# caller-owned directory; never reuse an existing staging directory.
+if [[ ! -d "$parent" || -L "$parent" || ! -O "$parent" || ! -w "$parent" || ! -x "$parent" ]]; then
+  printf '%s\n' 'Output parent must be an existing, owned, writable private directory.' >&2; exit 4
+fi
+mode=$(stat -c '%a' -- "$parent") || exit 4
+[[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 077) == 0 )) || { printf '%s\n' 'Output parent must not grant group or other access.' >&2; exit 4; }
+stage=$(mktemp -d -- "${parent%/}/.vibress-release-v${version}.XXXXXXXX") || exit 4
+keep=0
+cleanup() { if (( ! keep )); then rm -rf -- "$stage"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+base="https://github.com/vibress/vibress/releases/download/v${version}"
+descriptor=vibress-release-descriptor.json
+archive="vibress-dist-v${version}.tar.gz"
+fetch() {
+  local asset=$1 limit=$2 size
+  # Ignore user curl config; forbid cleartext redirects and cap transfer time.
+  curl --disable --fail --silent --show-error --location \
+    --proto '=https' --proto-redir '=https' --max-redirs 5 \
+    --connect-timeout 10 --max-time 180 --max-filesize "$limit" \
+    --output "$stage/$asset" "$base/$asset" || fail "download failed: $asset"
+  [[ -f "$stage/$asset" && ! -L "$stage/$asset" ]] || fail "missing asset: $asset"
+  size=$(wc -c < "$stage/$asset") || fail "cannot read: $asset"
+  ((size > 0 && size <= limit)) || fail "invalid asset size: $asset"
+  chmod 600 -- "$stage/$asset" || fail "cannot restrict permissions: $asset"
+}
+hash_file() { local digest; digest=$(sha256sum < "$1") || return 1; printf '%s\n' "${digest%% *}"; }
+fetch "$descriptor" 1048576
+actual=$(hash_file "$stage/$descriptor") || fail 'cannot hash descriptor'
+[[ "$actual" == "$descriptor_pin" ]] || fail 'descriptor does not match the approved digest'
+fetch "$descriptor.sig" 1048576
+fetch "$descriptor.pem" 1048576
+# Exact identity of the candidate's main-branch protected publisher. Do not
+# honor an environment-provided key, alternate signer, or signature bypass.
+cosign verify-blob "${cosign_verify_flags[@]}" \
+  --certificate "$stage/$descriptor.pem" --signature "$stage/$descriptor.sig" \
+  --certificate-identity 'https://github.com/vibress/vibress/.github/workflows/ghcr-publish.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  "$stage/$descriptor" >&2 || fail 'descriptor signature verification failed'
+# Only bootstrap metadata is checked here. Core owns Compose/image validation,
+# release authorization and installation. The descriptor pin must come from
+# an independently authenticated, current approval, not the download itself.
+bundle_digest=$(jq -er -s --arg version "$version" --arg revision "$revision" '
+  if length == 1 and (.[0] | type == "object" and .schemaVersion == 1
+    and .repository == "vibress/vibress" and .version == $version
+    and .tag == ("v" + $version) and .revision == $revision
+    and (.distBundleSha256 | type == "string" and test("^sha256:[0-9a-f]{64}$")))
+  then .[0].distBundleSha256 else error("descriptor identity/bundle mismatch") end
+' "$stage/$descriptor") || fail 'invalid release descriptor'
+[[ "$bundle_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'invalid bundle digest'
+fetch "$archive" 104857600
+actual=$(hash_file "$stage/$archive") || fail 'cannot hash distribution archive'
+[[ "sha256:$actual" == "$bundle_digest" ]] || fail 'distribution archive digest mismatch'
+# Core --bundle-dir expects SHA256SUMS. Generate it from the verified bytes,
+# not a remote checksum file (which could contain arbitrary pathnames).
+printf '%s  %s\n%s  %s\n' "$actual" "$archive" "$descriptor_pin" "$descriptor" > "$stage/SHA256SUMS"
+keep=1
+if [[ "$lang" == ar ]]; then
+  printf '%s\n' 'تم التحقق من الحزمة وتجهيزها فقط. لم تُفك أو تُنفذ؛ اتبع تعليمات الإصدار المعتمد.' >&2
+else
+  printf '%s\n' 'Release bundle staged; no extraction or installation performed. Follow the authorized release instructions.' >&2
+fi
+printf '%s\n' "$stage"

@@ -213,8 +213,12 @@ test('fresh-host install validates pins, installer checkout, and private output 
   const rev = 'a'.repeat(40);
   const sha = 'b'.repeat(64);
   try {
-    // Missing pins
-    assert.equal(runCli(['install', '--dir', installDir]), EXIT_USAGE);
+    // Partial pin overrides rejected
+    assert.equal(runCli(['install', '--dir', installDir, '--version', '0.2.1', '--revision', rev]), EXIT_USAGE);
+    assert.equal(runCli(['install', '--dir', installDir, '--version', '0.2.1', '--descriptor-sha256', sha]), EXIT_USAGE);
+    // Unapproved / legacy versions rejected when no explicit override pins are given
+    assert.equal(runCli(['install', '--dir', installDir, '--version', '9.9.9', '--non-interactive']), EXIT_USAGE);
+    assert.equal(runCli(['install', '--dir', installDir, '--version', '1.2.0-rc.1', '--non-interactive']), EXIT_USAGE);
     // Unpinned latest rejected
     assert.equal(runCli(['install', '--dir', installDir, '--version', 'latest', '--revision', rev, '--descriptor-sha256', sha]), EXIT_USAGE);
     // Invalid revision
@@ -226,9 +230,12 @@ test('fresh-host install validates pins, installer checkout, and private output 
       runCli(['install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha, '--site-url', 'ftp://example.org']),
       EXIT_USAGE,
     );
-    // Missing installer-dir
+    // Explicit override to missing installer-dir fails closed
     assert.equal(
-      runCli(['install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha, '--non-interactive']),
+      runCli([
+        'install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha,
+        '--installer-dir', path.join(root, 'does-not-exist'), '--non-interactive',
+      ]),
       EXIT_PREFLIGHT,
     );
     // --prepare-only requires --output-parent
@@ -247,6 +254,44 @@ test('fresh-host install validates pins, installer checkout, and private output 
       ]),
       EXIT_PREFLIGHT,
     );
+    // Zero-pin approved release resolution requires --yes/--non-interactive in non-TTY
+    assert.equal(runCli(['install', '--dir', installDir, '--version', '0.2.1', '--lang', 'ar']), EXIT_USAGE);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fresh-host install resolves approved release pins automatically and cleans up on failure', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-inst-auto-'));
+  const installDir = path.join(root, 'target');
+  const outputParent = path.join(root, 'private-stage');
+  const installerDir = path.join(root, 'installer');
+  const prepLog = path.join(root, 'prep-args.txt');
+  const bootDir = path.join(root, 'bootstrap-out');
+  fs.mkdirSync(outputParent, { mode: 0o700 });
+  fs.chmodSync(outputParent, 0o700);
+  fs.mkdirSync(bootDir, { mode: 0o700 });
+  fs.chmodSync(bootDir, 0o700);
+  fs.mkdirSync(path.join(installerDir, 'bin'), { recursive: true });
+  fs.writeFileSync(
+    path.join(installerDir, 'bin', 'vibress-prepare-install'),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${prepLog}"\nprintf '%s\\n' "${bootDir}"\n`,
+    { mode: 0o755 },
+  );
+  try {
+    assert.equal(
+      runCli([
+        'install', '--dir', installDir, '--version', '0.2.1', '--lang', 'ar',
+        '--installer-dir', installerDir, '--output-parent', outputParent, '--prepare-only', '--json',
+      ]),
+      EXIT_OK,
+    );
+    const prepArgs = fs.readFileSync(prepLog, 'utf8').trim().split('\n');
+    assert.ok(prepArgs.includes('0.2.1'));
+    assert.ok(prepArgs.includes('9a41c60538243ceee3234a7b0448200570e3a511'));
+    assert.ok(prepArgs.includes('9b2fe70c0f6eb25b622bd885b14731ee8e46ed864fa69c3d65f26c3a0005b32e'));
+    assert.ok(prepArgs.includes('ar'));
+    assert.ok(prepArgs.includes('--bootstrap'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

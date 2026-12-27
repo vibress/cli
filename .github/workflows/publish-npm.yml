@@ -1,16 +1,28 @@
-name: Publish @vibress/cli to npm
+name: Publish or Promote @vibress/cli on npm
 
-# Protected manual publishing workflow using npm OIDC Trusted Publishing and provenance.
+# Protected manual workflow using npm OIDC Trusted Publishing and provenance.
 # - No permanent NPM_TOKEN secrets are stored or used.
-# - Default dist-tag is 'next' and default dry_run is true.
-# - Promoting to 'latest' requires an explicit confirmation string AND a non-prerelease version.
-# - Publication requires explicit approval in the protected 'npm-publish' GitHub Environment.
+# - Separates 'publish' (new immutable version only) from 'promote' (dist-tag move only).
+# - Note on npm first publication: publishing a brand-new package ALWAYS assigns 'latest'
+#   in addition to any --tag passed. First publication must therefore be performed knowingly
+#   and explicitly by the Project Owner.
+# - Default action is 'publish', default dist_tag is 'next', default dry_run is true.
+# - Promoting to 'latest' requires a non-prerelease version AND confirm_promote_latest=PROMOTE_LATEST_<version>.
+# - Requires explicit approval in the protected 'npm-publish' GitHub Environment.
 
 on:
   workflow_dispatch:
     inputs:
+      action:
+        description: 'publish (new immutable version) or promote (move dist-tag on existing version)'
+        required: true
+        default: publish
+        type: choice
+        options:
+          - publish
+          - promote
       version:
-        description: 'Exact @vibress/cli version matching packages/cli/package.json (e.g. 0.2.0 or 0.2.0-rc.1)'
+        description: 'Exact @vibress/cli SemVer version (e.g. 0.2.0 or 0.2.0-rc.1)'
         required: true
         type: string
       dist_tag:
@@ -25,7 +37,7 @@ on:
           - beta
           - latest
       dry_run:
-        description: 'Run npm publish --dry-run only (do not publish to npmjs.com)'
+        description: 'Dry-run only (do not modify npmjs.com)'
         required: true
         default: true
         type: boolean
@@ -52,45 +64,53 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24.22.3'
-      - name: Validate version and dist-tag safety gates
+      - name: Validate action, version, and dist-tag safety gates
         env:
+          INPUT_ACTION: ${{ inputs.action }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_DIST_TAG: ${{ inputs.dist_tag }}
           INPUT_CONFIRM_LATEST: ${{ inputs.confirm_promote_latest }}
         run: |
           node -e '
             const fs = require("node:fs");
+            const action = process.env.INPUT_ACTION;
             const ver = process.env.INPUT_VERSION;
             const tag = process.env.INPUT_DIST_TAG;
             const confirm = process.env.INPUT_CONFIRM_LATEST;
             if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(ver)) {
               throw new Error(`Invalid SemVer version: ${ver}`);
             }
-            const pkg = JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8"));
-            if (pkg.name !== "@vibress/cli") throw new Error(`Unexpected package name: ${pkg.name}`);
-            if (pkg.version !== ver) throw new Error(`Version mismatch: package.json=${pkg.version}, input=${ver}`);
-            if (pkg.private === true) throw new Error("packages/cli/package.json must not have private: true");
+            if (action === "publish") {
+              const pkg = JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8"));
+              if (pkg.name !== "@vibress/cli") throw new Error(`Unexpected package name: ${pkg.name}`);
+              if (pkg.version !== ver) throw new Error(`Version mismatch: package.json=${pkg.version}, input=${ver}`);
+              if (pkg.private === true) throw new Error("packages/cli/package.json must not have private: true");
+            }
             if (tag === "latest") {
               if (ver.includes("-")) throw new Error("Pre-release versions must never be promoted to latest");
               if (confirm !== `PROMOTE_LATEST_${ver}`) {
                 throw new Error(`Promoting to latest requires confirm_promote_latest=PROMOTE_LATEST_${ver}`);
               }
             }
-            console.log(`Validated @vibress/cli@${ver} for dist-tag=${tag}`);
+            console.log(`Validated action=${action} @vibress/cli@${ver} dist-tag=${tag}`);
           '
       - name: Install devDependencies
+        if: inputs.action == 'publish'
         run: npm ci
       - name: Typecheck, build, and test @vibress/cli
+        if: inputs.action == 'publish'
         run: |
           npm run typecheck
           npm run build
           npm run test:ts
       - name: Validate packaging and contract invariants
+        if: inputs.action == 'publish'
         run: |
           python3 -B scripts/test-package-cli.py
           python3 -B -m unittest discover -s tests -v
       - name: Pack @vibress/cli tarball and record SHA-256
         id: pack
+        if: inputs.action == 'publish'
         run: |
           mkdir -p dist-tarball
           (cd packages/cli && npm pack --pack-destination ../../dist-tarball)
@@ -101,13 +121,14 @@ jobs:
           DIGEST="$(sha256sum "$TARBALL" | awk '{print $1}')"
           echo "sha256=$DIGEST" >> "$GITHUB_OUTPUT"
       - name: Upload verified tarball artifact
+        if: inputs.action == 'publish'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: vibress-cli-npm-tarball
           path: dist-tarball/
           retention-days: 14
 
-  publish:
+  execute:
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -120,11 +141,6 @@ jobs:
         with:
           node-version: '24.22.3'
           registry-url: 'https://registry.npmjs.org'
-      - name: Download verified tarball artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: vibress-cli-npm-tarball
-          path: dist-tarball
       - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
         run: |
           node -e '
@@ -135,7 +151,14 @@ jobs:
             if (!ok) throw new Error(`npm ${v} is older than 11.5.1 required for OIDC Trusted Publishing`);
             console.log(`npm ${v} supports OIDC Trusted Publishing`);
           '
+      - name: Download verified tarball artifact
+        if: inputs.action == 'publish'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: vibress-cli-npm-tarball
+          path: dist-tarball
       - name: Verify tarball checksum against verify job output
+        if: inputs.action == 'publish'
         env:
           EXPECTED_SHA256: ${{ needs.verify.outputs.tarball_sha256 }}
         run: |
@@ -144,7 +167,17 @@ jobs:
           ACTUAL_SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
           test "$ACTUAL_SHA256" = "$EXPECTED_SHA256"
           (cd dist-tarball && sha256sum -c SHA256SUMS)
-      - name: Publish @vibress/cli via OIDC Trusted Publishing with provenance
+      - name: Reject republishing an immutable existing version
+        if: inputs.action == 'publish'
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if npm view "@vibress/cli@${INPUT_VERSION}" version >/dev/null 2>&1; then
+            echo "ERROR: @vibress/cli@${INPUT_VERSION} already exists on npm. Published versions are immutable; use action=promote to move a dist-tag." >&2
+            exit 1
+          fi
+      - name: Publish new @vibress/cli version via OIDC Trusted Publishing with provenance
+        if: inputs.action == 'publish'
         env:
           INPUT_DIST_TAG: ${{ inputs.dist_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -155,4 +188,17 @@ jobs:
             npm publish "$TARBALL" --access public --tag "$INPUT_DIST_TAG" --dry-run
           else
             npm publish "$TARBALL" --access public --provenance --tag "$INPUT_DIST_TAG"
+          fi
+      - name: Promote existing @vibress/cli version dist-tag
+        if: inputs.action == 'promote'
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          npm view "@vibress/cli@${INPUT_VERSION}" version >/dev/null
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            echo "DRY-RUN: would run npm dist-tag add @vibress/cli@${INPUT_VERSION} ${INPUT_DIST_TAG}"
+          else
+            npm dist-tag add "@vibress/cli@${INPUT_VERSION}" "$INPUT_DIST_TAG"
           fi

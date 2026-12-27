@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "repository": "vibress/vibress",
+  "defaultVersion": "0.2.1",
+  "policyNote": "Approved early-development 0.x pre-release records verified from vibress/vibress GitHub Releases. Legacy 1.x candidates are intentionally excluded. PRODUCTION_NO_GO and RISK_ACCEPTANCE_NONE remain in force.",
+  "releases": {
+    "0.2.1": {
+      "version": "0.2.1",
+      "tag": "v0.2.1",
+      "channel": "prerelease",
+      "revoked": false,
+      "revision": "9a41c60538243ceee3234a7b0448200570e3a511",
+      "descriptorSha256": "9b2fe70c0f6eb25b622bd885b14731ee8e46ed864fa69c3d65f26c3a0005b32e",
+      "distBundleSha256": "sha256:dee76d5d0153df78950da1ae8cfa9cedd81040f5bccfd12b1dc14da7ae2c2f2a",
+      "issuedAt": "2026-12-22T20:27:00.558Z"
+    },
+    "0.2.0": {
+      "version": "0.2.0",
+      "tag": "v0.2.0",
+      "channel": "prerelease",
+      "revoked": false,
+      "revision": "bd159bfa8931c8fbee707e67d1a014996cf86bf7",
+      "descriptorSha256": "ad025f4ed9e2902757a4bdc95c7264ff84472072aa3fde1cea32d48483a05543",
+      "distBundleSha256": "sha256:f08ae6988ff66ce19add7fe82b1e8deeea78f63fa6ce0e77b3f53e3c882aedbb",
+      "issuedAt": "2026-12-22T17:12:54.599Z"
+    }
+  }
+}

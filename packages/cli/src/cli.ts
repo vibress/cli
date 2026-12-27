@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseEnvFile, runDoctor } from './doctor.js';
 import { resolveLocale, t, type CliLocale } from './i18n.js';
@@ -31,6 +31,90 @@ function readCliVersion(): string {
     // fallback if package.json is absent in a minimal invocation
   }
   return '0.2.0';
+}
+
+interface ApprovedReleaseRecord {
+  version: string;
+  tag: string;
+  channel: string;
+  revoked: boolean;
+  revision: string;
+  descriptorSha256: string;
+}
+
+interface ReleaseRegistry {
+  schemaVersion: number;
+  repository: string;
+  defaultVersion: string;
+  releases: Record<string, ApprovedReleaseRecord>;
+}
+
+function loadReleaseRegistry(): ReleaseRegistry | null {
+  try {
+    const raw = fs.readFileSync(new URL('../releases.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<ReleaseRegistry>;
+    if (
+      parsed.schemaVersion !== 1 ||
+      parsed.repository !== 'vibress/vibress' ||
+      typeof parsed.defaultVersion !== 'string' ||
+      !parsed.releases ||
+      typeof parsed.releases !== 'object'
+    ) {
+      return null;
+    }
+    return parsed as ReleaseRegistry;
+  } catch {
+    return null;
+  }
+}
+
+function resolveBundledInstallerDir(): string | null {
+  try {
+    const candidate = fileURLToPath(new URL('../installer', import.meta.url));
+    const manifestPath = path.join(candidate, 'VENDORED_FROM.json');
+    if (!isRegularNonSymlinkFile(manifestPath)) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function verifyBundledInstaller(installerDir: string): boolean {
+  try {
+    const manifestPath = path.join(installerDir, 'VENDORED_FROM.json');
+    if (!isRegularNonSymlinkFile(manifestPath)) return false;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      repository?: unknown;
+      revision?: unknown;
+      files?: Record<string, unknown>;
+    };
+    if (
+      manifest.repository !== 'vibress/installer' ||
+      typeof manifest.revision !== 'string' ||
+      !REVISION_RE.test(manifest.revision) ||
+      !manifest.files ||
+      typeof manifest.files !== 'object'
+    ) {
+      return false;
+    }
+    const requiredFiles = [
+      'bin/vibress-preflight',
+      'bin/vibress-fetch-release',
+      'bin/vibress-prepare-install',
+      'scripts/prepare_bootstrap.py',
+    ];
+    for (const rel of requiredFiles) {
+      const expected = manifest.files[rel];
+      if (typeof expected !== 'string' || !SHA256_RE.test(expected)) return false;
+      const fullPath = path.join(installerDir, rel);
+      if (!isRegularNonSymlinkFile(fullPath)) return false;
+      const actual = createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex');
+      if (actual !== expected) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const CLI_VERSION = readCliVersion();
@@ -432,12 +516,13 @@ export function runCli(argv: string[]): number {
         });
       }
       case 'install': {
-        const coreVersion = typeof values.version === 'string' ? values.version : undefined;
-        const revision = typeof values.revision === 'string' ? values.revision : undefined;
-        const descriptorSha256 = typeof values['descriptor-sha256'] === 'string' ? values['descriptor-sha256'] : undefined;
+        const requestedVersion = typeof values.version === 'string' ? values.version : undefined;
+        const explicitRevision = typeof values.revision === 'string' ? values.revision : undefined;
+        const explicitDigest = typeof values['descriptor-sha256'] === 'string' ? values['descriptor-sha256'] : undefined;
         const prepareOnly = Boolean(values['prepare-only']);
         const localInstaller = path.join(installDir, 'scripts', 'install.sh');
-        const hasPins = Boolean(coreVersion || revision || descriptorSha256);
+        const hasAnyOverride = Boolean(explicitRevision || explicitDigest);
+        const hasPins = Boolean(requestedVersion || hasAnyOverride);
 
         // Mode A: backward-compatible local installer when scripts/install.sh exists and no pins are given
         if (!hasPins && !prepareOnly && isRegularNonSymlinkFile(localInstaller)) {
@@ -456,11 +541,51 @@ export function runCli(argv: string[]): number {
           });
         }
 
-        // Mode B: fresh-host verified installation via trusted vibress/installer
-        if (!coreVersion || !revision || !descriptorSha256) {
-          console.error(t(locale, 'installPinsRequired'));
+        // Mode B: fresh-host verified installation via approved release records + bundled (or overridden) vibress/installer
+        if (hasAnyOverride && (!explicitRevision || !explicitDigest)) {
+          console.error(t(locale, 'installPartialPins'));
           return EXIT_USAGE;
         }
+
+        let coreVersion: string;
+        let revision: string;
+        let descriptorSha256: string;
+
+        if (explicitRevision && explicitDigest) {
+          if (!requestedVersion) {
+            console.error(t(locale, 'installPinsRequired'));
+            return EXIT_USAGE;
+          }
+          coreVersion = requestedVersion;
+          revision = explicitRevision;
+          descriptorSha256 = explicitDigest;
+        } else {
+          const registry = loadReleaseRegistry();
+          if (!registry) {
+            console.error(t(locale, 'installRegistryInvalid'));
+            return EXIT_PREFLIGHT;
+          }
+          const targetVersion = requestedVersion ?? registry.defaultVersion;
+          if (targetVersion.length > 40 || !STABLE_SEMVER_RE.test(targetVersion)) {
+            console.error(t(locale, 'installInvalidVersion'));
+            return EXIT_USAGE;
+          }
+          const record = Object.hasOwn(registry.releases, targetVersion)
+            ? registry.releases[targetVersion]
+            : undefined;
+          if (!record) {
+            console.error(`${t(locale, 'installReleaseUnapproved')}: ${targetVersion}`);
+            return EXIT_USAGE;
+          }
+          if (record.revoked) {
+            console.error(`${t(locale, 'installReleaseRevoked')}: ${targetVersion}`);
+            return EXIT_PREFLIGHT;
+          }
+          coreVersion = record.version;
+          revision = record.revision;
+          descriptorSha256 = record.descriptorSha256;
+        }
+
         if (coreVersion.length > 40 || !STABLE_SEMVER_RE.test(coreVersion)) {
           console.error(t(locale, 'installInvalidVersion'));
           return EXIT_USAGE;
@@ -479,14 +604,24 @@ export function runCli(argv: string[]): number {
           return EXIT_USAGE;
         }
 
-        const installerDirRaw = typeof values['installer-dir'] === 'string'
+        const installerDirOverride = typeof values['installer-dir'] === 'string'
           ? values['installer-dir']
           : process.env.VIBRESS_INSTALLER_DIR;
-        if (!installerDirRaw) {
-          console.error(t(locale, 'installInstallerRequired'));
-          return EXIT_PREFLIGHT;
+        let installerDir: string;
+        if (installerDirOverride) {
+          installerDir = path.resolve(installerDirOverride);
+        } else {
+          const bundled = resolveBundledInstallerDir();
+          if (!bundled) {
+            console.error(t(locale, 'installInstallerRequired'));
+            return EXIT_PREFLIGHT;
+          }
+          if (!verifyBundledInstaller(bundled)) {
+            console.error(t(locale, 'installInstallerTampered'));
+            return EXIT_PREFLIGHT;
+          }
+          installerDir = bundled;
         }
-        const installerDir = path.resolve(installerDirRaw);
         const prepareScript = path.join(installerDir, 'bin', 'vibress-prepare-install');
         if (!isRegularNonSymlinkFile(prepareScript)) {
           console.error(`${t(locale, 'installInstallerRequired')} (missing ${prepareScript})`);

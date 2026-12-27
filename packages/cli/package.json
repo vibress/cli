@@ -28,6 +28,12 @@
     "dist/doctor.js",
     "dist/i18n.js",
     "dist/lock.js",
+    "releases.json",
+    "installer/VENDORED_FROM.json",
+    "installer/bin/vibress-preflight",
+    "installer/bin/vibress-fetch-release",
+    "installer/bin/vibress-prepare-install",
+    "installer/scripts/prepare_bootstrap.py",
     "README.md",
     "LICENSE"
   ],
