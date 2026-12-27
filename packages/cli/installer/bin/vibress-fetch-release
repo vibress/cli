@@ -75,7 +75,7 @@ else
   exit 4
 fi
 [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 077) == 0 )) || { printf '%s\n' 'Output parent must not grant group or other access.' >&2; exit 4; }
-stage=$(mktemp -d -- "${parent%/}/.vibress-release-v${version}.XXXXXXXX") || exit 4
+stage=$(mktemp -d "${parent%/}/.vibress-release-v${version}.XXXXXXXX") || exit 4
 keep=0
 cleanup() { if (( ! keep )); then rm -rf -- "$stage"; fi; }
 trap cleanup EXIT
@@ -94,7 +94,7 @@ fetch() {
   [[ -f "$stage/$asset" && ! -L "$stage/$asset" ]] || fail "missing asset: $asset"
   size=$(wc -c < "$stage/$asset") || fail "cannot read: $asset"
   ((size > 0 && size <= limit)) || fail "invalid asset size: $asset"
-  chmod 600 -- "$stage/$asset" || fail "cannot restrict permissions: $asset"
+  chmod 600 "$stage/$asset" || fail "cannot restrict permissions: $asset"
 }
 hash_file() {
   local digest
@@ -112,7 +112,7 @@ fetch "$descriptor.sig" 1048576
 fetch "$descriptor.pem" 1048576
 # Exact identity of the candidate's main-branch protected publisher. Do not
 # honor an environment-provided key, alternate signer, or signature bypass.
-cosign verify-blob "${cosign_verify_flags[@]}" \
+cosign verify-blob ${cosign_verify_flags[@]+"${cosign_verify_flags[@]}"} \
   --certificate "$stage/$descriptor.pem" --signature "$stage/$descriptor.sig" \
   --certificate-identity 'https://github.com/vibress/vibress/.github/workflows/ghcr-publish.yml@refs/heads/main' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \

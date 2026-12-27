@@ -12,7 +12,7 @@ usage() {
 Usage: bash bin/vibress-preflight [--lang en|ar] [--dir /absolute/path]
        [--installer FILE --sha256 TRUSTED_SHA256] [--prepare-release]
 --prepare-release also checks signed release staging prerequisites.
-Checks Linux host prerequisites without installing software, creating directories,
+Checks Linux or macOS host prerequisites without installing software, creating directories,
 contacting a release server, or executing an installer. Optional SHA-256 must come
 from an independently authenticated, owner-approved release record.
 Exit codes: 0 checks passed; 2 invalid arguments; 4 prerequisites failed.
