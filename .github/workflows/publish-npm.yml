@@ -2,13 +2,14 @@ name: Publish or Promote @vibress/cli on npm
 
 # Protected manual workflow using npm OIDC Trusted Publishing and provenance.
 # - No permanent NPM_TOKEN secrets are stored or used.
-# - Separates 'publish' (new immutable version only) from 'promote' (dist-tag move only).
-# - Note on npm first publication: publishing a brand-new package ALWAYS assigns 'latest'
-#   in addition to any --tag passed. First publication must therefore be performed knowingly
-#   and explicitly by the Project Owner.
-# - Default action is 'publish', default dist_tag is 'next', default dry_run is true.
-# - Promoting to 'latest' requires a non-prerelease version AND confirm_promote_latest=PROMOTE_LATEST_<version>.
-# - Requires explicit approval in the protected 'npm-publish' GitHub Environment.
+# - Bound to an explicitly approved main-branch commit SHA (approved_commit_sha)
+#   and verified tarball SHA-256 (expected_tarball_sha256 required for live publish).
+# - Separates 'publish' (new immutable version only; npm >= 11.5.1) from
+#   'promote' (npm dist-tag add only; npm >= 11.21.0 or >= 12.2.0 AND requires
+#   explicit 'Allow npm dist-tag' opt-in on npmjs.com Trusted Publisher settings).
+# - First publication caveat: publishing a brand-new npm package ALWAYS assigns
+#   'latest' in addition to any --tag passed, and 'latest' cannot be deleted.
+# - Distinguishes confirmed E404 (package/version absent) from registry/network errors.
 
 on:
   workflow_dispatch:
@@ -24,6 +25,15 @@ on:
       version:
         description: 'Exact @vibress/cli SemVer version (e.g. 0.2.0 or 0.2.0-rc.1)'
         required: true
+        type: string
+      approved_commit_sha:
+        description: 'Exact 40-hex approved main-branch commit SHA to publish from'
+        required: true
+        type: string
+      expected_tarball_sha256:
+        description: 'Expected 64-hex tarball SHA-256 (required when action=publish and dry_run=false)'
+        required: false
+        default: ''
         type: string
       dist_tag:
         description: 'npm dist-tag (never defaults to latest)'
@@ -57,26 +67,49 @@ jobs:
       contents: read
     outputs:
       tarball_sha256: ${{ steps.pack.outputs.sha256 }}
+      checked_out_sha: ${{ steps.gate.outputs.checked_out_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.approved_commit_sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24.22.3'
-      - name: Validate action, version, and dist-tag safety gates
+      - name: Validate main ref, approved commit, version, and dist-tag safety gates
+        id: gate
         env:
+          GITHUB_REF: ${{ github.ref }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_APPROVED_SHA: ${{ inputs.approved_commit_sha }}
+          INPUT_EXPECTED_TARBALL_SHA: ${{ inputs.expected_tarball_sha256 }}
           INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_CONFIRM_LATEST: ${{ inputs.confirm_promote_latest }}
         run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "ERROR: publish/promote workflow must be dispatched from refs/heads/main (got $GITHUB_REF)" >&2
+            exit 1
+          fi
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "checked_out_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
           node -e '
             const fs = require("node:fs");
             const action = process.env.INPUT_ACTION;
             const ver = process.env.INPUT_VERSION;
+            const approvedSha = process.env.INPUT_APPROVED_SHA;
+            const headSha = process.argv[1];
+            const expectedTarballSha = process.env.INPUT_EXPECTED_TARBALL_SHA;
             const tag = process.env.INPUT_DIST_TAG;
+            const dryRun = process.env.INPUT_DRY_RUN === "true";
             const confirm = process.env.INPUT_CONFIRM_LATEST;
+            if (!/^[0-9a-f]{40}$/.test(approvedSha)) {
+              throw new Error(`Invalid approved_commit_sha: expected 40 lowercase hex chars`);
+            }
+            if (headSha !== approvedSha) {
+              throw new Error(`Checked out commit ${headSha} does not match approved_commit_sha ${approvedSha}`);
+            }
             if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(ver)) {
               throw new Error(`Invalid SemVer version: ${ver}`);
             }
@@ -85,6 +118,12 @@ jobs:
               if (pkg.name !== "@vibress/cli") throw new Error(`Unexpected package name: ${pkg.name}`);
               if (pkg.version !== ver) throw new Error(`Version mismatch: package.json=${pkg.version}, input=${ver}`);
               if (pkg.private === true) throw new Error("packages/cli/package.json must not have private: true");
+              if (!dryRun && !/^[0-9a-f]{64}$/.test(expectedTarballSha)) {
+                throw new Error("Live publish requires explicit 64-hex expected_tarball_sha256");
+              }
+              if (expectedTarballSha && !/^[0-9a-f]{64}$/.test(expectedTarballSha)) {
+                throw new Error("Invalid expected_tarball_sha256 format");
+              }
             }
             if (tag === "latest") {
               if (ver.includes("-")) throw new Error("Pre-release versions must never be promoted to latest");
@@ -92,8 +131,14 @@ jobs:
                 throw new Error(`Promoting to latest requires confirm_promote_latest=PROMOTE_LATEST_${ver}`);
               }
             }
-            console.log(`Validated action=${action} @vibress/cli@${ver} dist-tag=${tag}`);
-          '
+            console.log(`Validated action=${action} @vibress/cli@${ver} commit=${headSha} dist-tag=${tag}`);
+          ' "$HEAD_SHA"
+      - name: Verify approved commit is on main
+        env:
+          INPUT_APPROVED_SHA: ${{ inputs.approved_commit_sha }}
+        run: |
+          git fetch --depth=50 origin main
+          git merge-base --is-ancestor "$INPUT_APPROVED_SHA" origin/main
       - name: Install devDependencies
         if: inputs.action == 'publish'
         run: npm ci
@@ -111,6 +156,8 @@ jobs:
       - name: Pack @vibress/cli tarball and record SHA-256
         id: pack
         if: inputs.action == 'publish'
+        env:
+          INPUT_EXPECTED_TARBALL_SHA: ${{ inputs.expected_tarball_sha256 }}
         run: |
           mkdir -p dist-tarball
           (cd packages/cli && npm pack --pack-destination ../../dist-tarball)
@@ -119,6 +166,10 @@ jobs:
           tar -tzf "$TARBALL" | sort
           sha256sum "$TARBALL" | tee dist-tarball/SHA256SUMS
           DIGEST="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          if [ -n "$INPUT_EXPECTED_TARBALL_SHA" ] && [ "$DIGEST" != "$INPUT_EXPECTED_TARBALL_SHA" ]; then
+            echo "ERROR: Tarball SHA-256 mismatch: actual=$DIGEST expected=$INPUT_EXPECTED_TARBALL_SHA" >&2
+            exit 1
+          fi
           echo "sha256=$DIGEST" >> "$GITHUB_OUTPUT"
       - name: Upload verified tarball artifact
         if: inputs.action == 'publish'
@@ -141,15 +192,27 @@ jobs:
         with:
           node-version: '24.22.3'
           registry-url: 'https://registry.npmjs.org'
-      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
+      - name: Verify npm CLI version for OIDC Trusted Publishing
+        env:
+          INPUT_ACTION: ${{ inputs.action }}
         run: |
           node -e '
             const { execFileSync } = require("node:child_process");
+            const action = process.env.INPUT_ACTION;
             const v = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
             const [maj, min, pat] = v.split(".").map(Number);
-            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
-            if (!ok) throw new Error(`npm ${v} is older than 11.5.1 required for OIDC Trusted Publishing`);
-            console.log(`npm ${v} supports OIDC Trusted Publishing`);
+            const gte = (M, m, p) => maj > M || (maj === M && (min > m || (min === m && pat >= p)));
+            if (action === "promote") {
+              const ok = gte(11, 21, 0) || gte(12, 2, 0);
+              if (!ok) {
+                throw new Error(`npm ${v} does not support OIDC dist-tag promotion (requires >= 11.21.0 or >= 12.2.0, plus npmjs.com Trusted Publisher "Allow npm dist-tag" opt-in)`);
+              }
+            } else {
+              if (!gte(11, 5, 1)) {
+                throw new Error(`npm ${v} is older than 11.5.1 required for OIDC Trusted Publishing`);
+              }
+            }
+            console.log(`npm ${v} satisfies OIDC requirement for action=${action}`);
           '
       - name: Download verified tarball artifact
         if: inputs.action == 'publish'
@@ -157,23 +220,38 @@ jobs:
         with:
           name: vibress-cli-npm-tarball
           path: dist-tarball
-      - name: Verify tarball checksum against verify job output
+      - name: Verify tarball checksum against verify job output and owner input
         if: inputs.action == 'publish'
         env:
-          EXPECTED_SHA256: ${{ needs.verify.outputs.tarball_sha256 }}
+          EXPECTED_JOB_SHA: ${{ needs.verify.outputs.tarball_sha256 }}
+          EXPECTED_INPUT_SHA: ${{ inputs.expected_tarball_sha256 }}
         run: |
           TARBALL="$(find dist-tarball -maxdepth 1 -name '*.tgz' | head -n 1)"
           test -n "$TARBALL"
-          ACTUAL_SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
-          test "$ACTUAL_SHA256" = "$EXPECTED_SHA256"
+          ACTUAL_SHA="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          test "$ACTUAL_SHA" = "$EXPECTED_JOB_SHA"
+          if [ -n "$EXPECTED_INPUT_SHA" ]; then
+            test "$ACTUAL_SHA" = "$EXPECTED_INPUT_SHA"
+          fi
           (cd dist-tarball && sha256sum -c SHA256SUMS)
-      - name: Reject republishing an immutable existing version
+      - name: Check registry state (distinguish confirmed E404 from lookup errors)
         if: inputs.action == 'publish'
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if npm view "@vibress/cli@${INPUT_VERSION}" version >/dev/null 2>&1; then
+          set +e
+          OUT="$(npm view "@vibress/cli@${INPUT_VERSION}" version --json 2>&1)"
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
             echo "ERROR: @vibress/cli@${INPUT_VERSION} already exists on npm. Published versions are immutable; use action=promote to move a dist-tag." >&2
+            exit 1
+          fi
+          if printf '%s' "$OUT" | grep -qE '"code"\s*:\s*"E404"|npm error code E404|404 Not Found'; then
+            echo "Confirmed @vibress/cli@${INPUT_VERSION} is absent on npmjs.com (E404)."
+          else
+            echo "ERROR: Registry lookup failed (not a confirmed E404). Refusing to proceed:" >&2
+            printf '%s\n' "$OUT" >&2
             exit 1
           fi
       - name: Publish new @vibress/cli version via OIDC Trusted Publishing with provenance
