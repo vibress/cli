@@ -24,9 +24,11 @@ jobs:
           - arch: amd64
             runner: ubuntu-24.04
             cosign_arch: amd64
+            cosign_sha256: 064954c5d8c7e3b28188eee5b1727b31c411550bc5fefd41aa672d3c761d103a
           - arch: arm64
             runner: ubuntu-24.04-arm
             cosign_arch: arm64
+            cosign_sha256: 56a16480bdd56ec789abaa65924402f6b92c0041f06885995853c05567b76f34
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
@@ -36,15 +38,17 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24.22.3'
-      - name: Install Cosign v2.6.1 (${{ matrix.cosign_arch }}) and verify prerequisites
+      - name: Install Cosign v2.6.1 (${{ matrix.cosign_arch }}) and verify SHA-256 & prerequisites
         env:
           COSIGN_ARCH: ${{ matrix.cosign_arch }}
+          COSIGN_SHA256: ${{ matrix.cosign_sha256 }}
         run: |
           set -euo pipefail
           COSIGN_VER="v2.6.1"
           URL="https://github.com/sigstore/cosign/releases/download/${COSIGN_VER}/cosign-linux-${COSIGN_ARCH}"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --output "$RUNNER_TEMP/cosign" "$URL"
+          echo "${COSIGN_SHA256}  ${RUNNER_TEMP}/cosign" | sha256sum -c -
           chmod 755 "$RUNNER_TEMP/cosign"
           sudo mv "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
           cosign version
@@ -100,24 +104,26 @@ jobs:
           vibress install \
             --dir "$INSTALL_DIR" \
             --version 0.2.1 \
-            --site-url http://127.0.0.1:8080 \
+            --site-url http://127.0.0.1:7777 \
             --non-interactive \
             --yes
 
-          # 2. Verify status and healthy startup / setup wizard availability
+          # 2. Verify status and healthy startup / setup wizard availability on published port 7777
           vibress status --dir "$INSTALL_DIR"
           READY=0
-          for i in $(seq 1 36); do
-            STATUS="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8080/ || true)"
-            if [ "$STATUS" = "200" ] || [ "$STATUS" = "302" ] || [ "$STATUS" = "307" ]; then
-              echo "Gateway/setup reachable with HTTP $STATUS on attempt $i"
+          for i in $(seq 1 24); do
+            STATUS="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:7777/ || true)"
+            ADMIN_STATUS="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:7777/admin/ || true)"
+            if { [ "$STATUS" = "200" ] || [ "$STATUS" = "302" ] || [ "$STATUS" = "307" ]; } && \
+               { [ "$ADMIN_STATUS" = "200" ] || [ "$ADMIN_STATUS" = "302" ] || [ "$ADMIN_STATUS" = "307" ]; }; then
+              echo "Gateway reachable (HTTP $STATUS) and admin/setup reachable (HTTP $ADMIN_STATUS) on attempt $i"
               READY=1
               break
             fi
             sleep 5
           done
           if [ "$READY" -ne 1 ]; then
-            echo "ERROR: Vibress did not become reachable on http://127.0.0.1:8080" >&2
+            echo "ERROR: Vibress did not become reachable on http://127.0.0.1:7777" >&2
             docker compose -f "$INSTALL_DIR/compose.dist.yml" ps >&2 || true
             docker compose -f "$INSTALL_DIR/compose.dist.yml" logs --tail=80 >&2 || true
             exit 1
@@ -128,7 +134,7 @@ jobs:
           vibress start --dir "$INSTALL_DIR"
           STARTED=0
           for i in $(seq 1 24); do
-            STATUS="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8080/ || true)"
+            STATUS="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:7777/ || true)"
             if [ "$STATUS" = "200" ] || [ "$STATUS" = "302" ] || [ "$STATUS" = "307" ]; then
               echo "Restarted stack reachable with HTTP $STATUS on attempt $i"
               STARTED=1
