@@ -30,7 +30,7 @@ function readCliVersion(): string {
   } catch {
     // fallback if package.json is absent in a minimal invocation
   }
-  return '0.2.0';
+  return '0.2.1';
 }
 
 interface ApprovedReleaseRecord {
@@ -271,31 +271,39 @@ export function runCli(argv: string[]): number {
     return EXIT_OK;
   }
 
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    strict: false,
-    options: {
-      dir: { type: 'string' },
-      json: { type: 'boolean', default: false },
-      yes: { type: 'boolean', default: false },
-      'non-interactive': { type: 'boolean', default: false },
-      'purge-data': { type: 'boolean', default: false },
-      locale: { type: 'string' },
-      lang: { type: 'string' },
-      service: { type: 'string' },
-      tail: { type: 'string', default: '100' },
-      follow: { type: 'boolean', default: false },
-      'site-url': { type: 'string' },
-      version: { type: 'string' },
-      revision: { type: 'string' },
-      'descriptor-sha256': { type: 'string' },
-      'installer-dir': { type: 'string' },
-      'output-parent': { type: 'string' },
-      'prepare-only': { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
+  let parsed: ReturnType<typeof parseArgs>;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        dir: { type: 'string' },
+        json: { type: 'boolean', default: false },
+        yes: { type: 'boolean', short: 'y', default: false },
+        'non-interactive': { type: 'boolean', default: false },
+        'purge-data': { type: 'boolean', default: false },
+        locale: { type: 'string' },
+        lang: { type: 'string' },
+        service: { type: 'string' },
+        tail: { type: 'string', default: '100' },
+        follow: { type: 'boolean', default: false },
+        'site-url': { type: 'string' },
+        version: { type: 'string' },
+        revision: { type: 'string' },
+        'descriptor-sha256': { type: 'string' },
+        'installer-dir': { type: 'string' },
+        'output-parent': { type: 'string' },
+        'prepare-only': { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(msg);
+    return EXIT_USAGE;
+  }
+  const { values, positionals } = parsed;
 
   const explicitLocale = typeof values.lang === 'string'
     ? values.lang

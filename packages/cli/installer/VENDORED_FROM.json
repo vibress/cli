@@ -1,10 +1,10 @@
 {
   "files": {
-    "bin/vibress-fetch-release": "3e8aad50326b5d04c2fbb44dc8de82281cc03b797658962b4de0d0798a240dcf",
-    "bin/vibress-preflight": "af2325d1c4e1b13a0cca258ef89cbc5d045aa8ba5796ef197c1d2387591ecea3",
-    "bin/vibress-prepare-install": "5cc9f1d2596d42e213db7f21266b45644aad4c73cb62f608410ede0d5fd663ea",
+    "bin/vibress-fetch-release": "26bf40b9fc56a2f67c612ec28c740f66f85daf0b5e74bb59ab9f62d26b8eeee0",
+    "bin/vibress-preflight": "5c83c03bc69e32de0574daacda8f5f48a32b086ff71e958002d5d222679c0f6b",
+    "bin/vibress-prepare-install": "6fd5687cb3e06c3cd0e2713e36134d7c73697c15d26b393a08f5f210c961f6d1",
     "scripts/prepare_bootstrap.py": "1c5f9cc4cbe779d2ce40c14fe36034f530d7e01594b25e5ce14732f06c0a79cb"
   },
   "repository": "vibress/installer",
-  "revision": "23913710cceec770174ee8cf7d2907746931e725"
+  "revision": "b49818b9e32d950b0adb340afa46a2b172a94dc5"
 }

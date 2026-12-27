@@ -35,9 +35,18 @@ done
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#version} -le 40 ]] || invalid
 [[ "$revision" =~ ^[0-9a-f]{40}$ && "$descriptor_pin" =~ ^[0-9a-f]{64}$ ]] || invalid
 [[ "$parent" == /* && ! "$parent" =~ [[:cntrl:]] && "$lang" =~ ^(en|ar)$ ]] || invalid
-for tool in curl cosign jq sha256sum mktemp rm wc chmod stat awk; do
+for tool in curl cosign jq mktemp rm wc chmod stat awk; do
   command -v "$tool" >/dev/null 2>&1 || { printf 'Missing prerequisite: %s\n' "$tool" >&2; exit 4; }
 done
+hash_tool=''
+if command -v sha256sum >/dev/null 2>&1; then
+  hash_tool=sha256sum
+elif command -v shasum >/dev/null 2>&1; then
+  hash_tool=shasum
+else
+  printf '%s\n' 'Missing prerequisite: sha256sum or shasum' >&2
+  exit 4
+fi
 # Validate supported Cosign version range (v2.x and v3.x). Fail closed on
 # unsupported or unparseable versions with an actionable error.
 cosign_version_out=$(cosign version 2>/dev/null || true)
@@ -57,7 +66,14 @@ fi
 if [[ ! -d "$parent" || -L "$parent" || ! -O "$parent" || ! -w "$parent" || ! -x "$parent" ]]; then
   printf '%s\n' 'Output parent must be an existing, owned, writable private directory.' >&2; exit 4
 fi
-mode=$(stat -c '%a' -- "$parent") || exit 4
+if mode=$(stat -c '%a' -- "$parent" 2>/dev/null); then
+  :
+elif mode=$(stat -f '%Lp' -- "$parent" 2>/dev/null); then
+  :
+else
+  printf '%s\n' 'Cannot inspect output parent permissions.' >&2
+  exit 4
+fi
 [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 077) == 0 )) || { printf '%s\n' 'Output parent must not grant group or other access.' >&2; exit 4; }
 stage=$(mktemp -d -- "${parent%/}/.vibress-release-v${version}.XXXXXXXX") || exit 4
 keep=0
@@ -80,7 +96,15 @@ fetch() {
   ((size > 0 && size <= limit)) || fail "invalid asset size: $asset"
   chmod 600 -- "$stage/$asset" || fail "cannot restrict permissions: $asset"
 }
-hash_file() { local digest; digest=$(sha256sum < "$1") || return 1; printf '%s\n' "${digest%% *}"; }
+hash_file() {
+  local digest
+  if [[ "$hash_tool" == sha256sum ]]; then
+    digest=$(sha256sum < "$1") || return 1
+  else
+    digest=$(shasum -a 256 < "$1") || return 1
+  fi
+  printf '%s\n' "${digest%% *}"
+}
 fetch "$descriptor" 1048576
 actual=$(hash_file "$stage/$descriptor") || fail 'cannot hash descriptor'
 [[ "$actual" == "$descriptor_pin" ]] || fail 'descriptor does not match the approved digest'
