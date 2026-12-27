@@ -245,7 +245,7 @@ jobs:
           if [ -n "$EXPECTED_INPUT_SHA" ]; then
             test "$ACTUAL_SHA" = "$EXPECTED_INPUT_SHA"
           fi
-          (cd dist-tarball && sha256sum -c SHA256SUMS)
+          sha256sum -c dist-tarball/SHA256SUMS
       - name: Check registry state (distinguish confirmed E404 from lookup errors)
         if: inputs.action == 'publish'
         env:
