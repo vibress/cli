@@ -56,6 +56,11 @@ on:
         required: false
         default: ''
         type: string
+      bootstrap_first_publish:
+        description: 'One-time bootstrap ONLY for initial @vibress/cli@0.2.0 publish using NPM_BOOTSTRAP_TOKEN'
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -87,6 +92,7 @@ jobs:
           INPUT_DIST_TAG: ${{ inputs.dist_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_CONFIRM_LATEST: ${{ inputs.confirm_promote_latest }}
+          INPUT_BOOTSTRAP: ${{ inputs.bootstrap_first_publish }}
         run: |
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
             echo "ERROR: publish/promote workflow must be dispatched from refs/heads/main (got $GITHUB_REF)" >&2
@@ -104,6 +110,7 @@ jobs:
             const tag = process.env.INPUT_DIST_TAG;
             const dryRun = process.env.INPUT_DRY_RUN === "true";
             const confirm = process.env.INPUT_CONFIRM_LATEST;
+            const bootstrap = process.env.INPUT_BOOTSTRAP === "true";
             if (!/^[0-9a-f]{40}$/.test(approvedSha)) {
               throw new Error(`Invalid approved_commit_sha: expected 40 lowercase hex chars`);
             }
@@ -112,6 +119,11 @@ jobs:
             }
             if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(ver)) {
               throw new Error(`Invalid SemVer version: ${ver}`);
+            }
+            if (bootstrap) {
+              if (action !== "publish" || ver !== "0.2.0" || tag !== "next") {
+                throw new Error("bootstrap_first_publish is strictly limited to action=publish, version=0.2.0, dist_tag=next");
+              }
             }
             if (action === "publish") {
               const pkg = JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8"));
@@ -238,8 +250,24 @@ jobs:
         if: inputs.action == 'publish'
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BOOTSTRAP: ${{ inputs.bootstrap_first_publish }}
         run: |
           set +e
+          if [ "$INPUT_BOOTSTRAP" = "true" ]; then
+            PKG_OUT="$(npm view "@vibress/cli" name --json 2>&1)"
+            PKG_RC=$?
+            if [ "$PKG_RC" -eq 0 ]; then
+              echo "ERROR: @vibress/cli already exists on npm. One-time bootstrap is forbidden once the package exists; use OIDC Trusted Publishing." >&2
+              exit 1
+            fi
+            if printf '%s' "$PKG_OUT" | grep -qE '"code"\s*:\s*"E404"|npm error code E404|404 Not Found'; then
+              echo "Confirmed @vibress/cli package does not yet exist on npmjs.com (E404)."
+            else
+              echo "ERROR: Registry lookup failed while checking package absence (not a confirmed E404):" >&2
+              printf '%s\n' "$PKG_OUT" >&2
+              exit 1
+            fi
+          fi
           OUT="$(npm view "@vibress/cli@${INPUT_VERSION}" version --json 2>&1)"
           RC=$?
           set -e
@@ -255,7 +283,7 @@ jobs:
             exit 1
           fi
       - name: Publish new @vibress/cli version via OIDC Trusted Publishing with provenance
-        if: inputs.action == 'publish'
+        if: inputs.action == 'publish' && !inputs.bootstrap_first_publish
         env:
           INPUT_DIST_TAG: ${{ inputs.dist_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -265,6 +293,27 @@ jobs:
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             npm publish "$TARBALL" --access public --tag "$INPUT_DIST_TAG" --dry-run
           else
+            npm publish "$TARBALL" --access public --provenance --tag "$INPUT_DIST_TAG"
+          fi
+      - name: One-time bootstrap publish @vibress/cli@0.2.0 with NPM_BOOTSTRAP_TOKEN and provenance
+        if: inputs.action == 'publish' && inputs.bootstrap_first_publish
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
+        run: |
+          test "$INPUT_VERSION" = "0.2.0"
+          test "$INPUT_DIST_TAG" = "next"
+          TARBALL="$(find dist-tarball -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            npm publish "$TARBALL" --access public --tag "$INPUT_DIST_TAG" --dry-run
+          else
+            if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+              echo "ERROR: NPM_BOOTSTRAP_TOKEN environment secret is required for live one-time bootstrap publish." >&2
+              exit 1
+            fi
             npm publish "$TARBALL" --access public --provenance --tag "$INPUT_DIST_TAG"
           fi
       - name: Promote existing @vibress/cli version dist-tag
