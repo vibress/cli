@@ -573,7 +573,7 @@ export function runCli(argv: string[]): number {
           const record = Object.hasOwn(registry.releases, targetVersion)
             ? registry.releases[targetVersion]
             : undefined;
-          if (!record) {
+          if (!record || record.version !== targetVersion) {
             console.error(`${t(locale, 'installReleaseUnapproved')}: ${targetVersion}`);
             return EXIT_USAGE;
           }
