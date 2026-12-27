@@ -160,7 +160,7 @@ test('compiled CLI entrypoint emits version JSON on ordinary, spaced, #, %, and 
         encoding: 'utf8',
       });
       const parsed = JSON.parse(stdout);
-      assert.equal(parsed.version, '0.2.0');
+      assert.equal(parsed.version, '0.2.1');
       assert.ok(typeof parsed.node === 'string' && parsed.node.startsWith('v'));
       assert.equal(parsed.platform, process.platform);
       assert.equal(parsed.arch, process.arch);
@@ -375,6 +375,20 @@ test('mode A local install.sh remains backward compatible without pins', () => {
     assert.ok(args.includes('--dir'));
     assert.ok(args.includes('--non-interactive'));
     assert.ok(args.includes('https://example.org'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('-y acts as alias for --yes and unknown flags are rejected with EXIT_USAGE', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-strict-'));
+  const scripts = path.join(dir, 'scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(path.join(scripts, 'restore.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  try {
+    assert.equal(runCli(['restore', 'backup.sql.gz', '-y', '--dir', dir]), EXIT_OK);
+    assert.equal(runCli(['version', '--unknown-flag']), EXIT_USAGE);
+    assert.equal(runCli(['doctor', '--bogus=1']), EXIT_USAGE);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

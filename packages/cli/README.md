@@ -4,14 +4,13 @@ Official operator CLI for installing and managing self-hosted [Vibress](https://
 
 أداة سطر الأوامر الرسمية لتثبيت وإدارة نشرات [Vibress](https://github.com/vibress/vibress) المستضافة ذاتيًا.
 
-> **Pre-publication notice:** `@vibress/cli` is not yet published to npmjs.com. Distribution is prepared for owner authorization via OIDC Trusted Publishing. `PRODUCTION_NO_GO` and `RISK_ACCEPTANCE_NONE` remain in force until release gates are formally satisfied.
+> **Status:** `@vibress/cli@0.2.0` is published on npmjs.com (`next` / `latest`). Version `0.2.1` adds official macOS (AMD64/ARM64 with Docker Desktop) support, `-y` confirmation alias, strict unknown-argument rejection, and enhanced `vibress doctor` checks. `PRODUCTION_NO_GO` and `RISK_ACCEPTANCE_NONE` remain in force.
 
 ## Requirements
 
 - **Node.js** `>= 24.0.0`
-- **Linux** (`amd64` / `arm64`) for production installations (`darwin` supported for local checks)
-- **Docker Engine >= 24** and **Docker Compose v2+** for service lifecycle commands
-- For fresh-host verified installation via `vibress install`: `bash`, `curl`, `cosign` (`v2.x` or `v3.x`), `jq`, `python3` (`>= 3.11`), and GNU coreutils (the canonical `vibress/installer` helper scripts are bundled and SHA-256 verified automatically — no manual clone required)
+- **Linux or macOS** (`amd64` / `arm64`) — uses **Docker Engine >= 24** on Linux or **Docker Desktop** on macOS, with **Docker Compose v2+**
+- For fresh-host verified installation via `vibress install`: `bash`, `curl`, `cosign` (`v2.x` or `v3.x`), `jq`, `python3` (`>= 3.11`), and `sha256sum` or `shasum` (on macOS: `brew install cosign jq`) — canonical `vibress/installer` helpers are bundled and SHA-256 verified automatically
 
 ## Installation & Usage
 

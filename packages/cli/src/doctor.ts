@@ -25,6 +25,17 @@ function tryExec(cmd: string, args: string[]): string | null {
   }
 }
 
+function installHint(platform: string, tool: string): string {
+  if (platform === 'darwin') {
+    if (tool === 'docker') return 'install and start Docker Desktop (https://www.docker.com/products/docker-desktop/)';
+    if (tool === 'cosign') return 'brew install cosign';
+    if (tool === 'jq') return 'brew install jq';
+    if (tool === 'python3') return 'brew install python@3.11';
+    return `brew install ${tool}`;
+  }
+  return `install ${tool} using your system package manager`;
+}
+
 export function parseEnvFile(content: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const rawLine of content.split(/\r?\n/)) {
@@ -46,7 +57,7 @@ export function runDoctor(installDir: string): DoctorReport {
 
   checks.push({
     name: 'platform',
-    status: platform === 'linux' || platform === 'darwin' ? 'pass' : 'fail',
+    status: (platform === 'linux' || platform === 'darwin') && (arch === 'x64' || arch === 'arm64') ? 'pass' : 'fail',
     detail: `${platform}/${arch}`,
   });
 
@@ -61,14 +72,74 @@ export function runDoctor(installDir: string): DoctorReport {
   checks.push({
     name: 'docker',
     status: dockerVer ? 'pass' : 'fail',
-    detail: dockerVer ?? 'docker not found',
+    detail: dockerVer ?? `docker not found (${installHint(platform, 'docker')})`,
   });
 
   const composeVer = tryExec('docker', ['compose', 'version']);
   checks.push({
     name: 'docker-compose',
     status: composeVer ? 'pass' : 'fail',
-    detail: composeVer ?? 'docker compose v2 not found',
+    detail: composeVer ?? `docker compose v2 not found (${installHint(platform, 'docker')})`,
+  });
+
+  if (dockerVer) {
+    const engineVer = tryExec('docker', ['info', '--format', '{{.ServerVersion}}']);
+    const engineMajor = engineVer ? Number(engineVer.split('.')[0]) : 0;
+    checks.push({
+      name: 'docker-engine',
+      status: engineVer && engineMajor >= 24 ? 'pass' : 'fail',
+      detail: engineVer
+        ? `Docker Engine ${engineVer}`
+        : `docker daemon unreachable (${platform === 'darwin' ? 'ensure Docker Desktop is running' : 'start Docker Engine'})`,
+    });
+  }
+
+  const cosignOut = tryExec('cosign', ['version']);
+  const cosignMatch = cosignOut ? /^GitVersion:\s*(v([23])\.\d+\.\d+(?:[+-].*)?)$/m.exec(cosignOut) : null;
+  checks.push({
+    name: 'cosign',
+    status: cosignMatch ? 'pass' : cosignOut ? 'fail' : 'warn',
+    detail: cosignMatch
+      ? `cosign ${cosignMatch[1]}`
+      : cosignOut
+        ? `unsupported cosign version (${installHint(platform, 'cosign')}; requires v2.x or v3.x)`
+        : `cosign not found — required for verified install (${installHint(platform, 'cosign')})`,
+  });
+
+  const jqVer = tryExec('jq', ['--version']);
+  checks.push({
+    name: 'jq',
+    status: jqVer ? 'pass' : 'warn',
+    detail: jqVer ?? `jq not found — required for verified install (${installHint(platform, 'jq')})`,
+  });
+
+  const curlVer = tryExec('curl', ['--version']);
+  checks.push({
+    name: 'curl',
+    status: curlVer ? 'pass' : 'warn',
+    detail: curlVer ? (curlVer.split('\n')[0] ?? 'curl present') : `curl not found (${installHint(platform, 'curl')})`,
+  });
+
+  const sha256Tool = tryExec('sha256sum', ['--version'])
+    ? 'sha256sum'
+    : tryExec('shasum', ['--version'])
+      ? 'shasum -a 256'
+      : null;
+  checks.push({
+    name: 'sha256',
+    status: sha256Tool ? 'pass' : 'warn',
+    detail: sha256Tool ?? 'neither sha256sum nor shasum found',
+  });
+
+  const pyVer = tryExec('python3', ['-c', 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")']);
+  const pyParts = pyVer ? pyVer.split('.').map(Number) : [];
+  const pyOk = (pyParts[0] ?? 0) > 3 || ((pyParts[0] ?? 0) === 3 && (pyParts[1] ?? 0) >= 11);
+  checks.push({
+    name: 'python3',
+    status: pyOk ? 'pass' : 'warn',
+    detail: pyVer
+      ? (pyOk ? `Python ${pyVer}` : `Python ${pyVer} (< 3.11 required for verified bootstrap; ${installHint(platform, 'python3')})`)
+      : `python3 not found — required for verified bootstrap (${installHint(platform, 'python3')})`,
   });
 
   const totalMemGb = os.totalmem() / (1024 ** 3);

@@ -12,7 +12,7 @@ usage() {
 Usage: bash bin/vibress-preflight [--lang en|ar] [--dir /absolute/path]
        [--installer FILE --sha256 TRUSTED_SHA256] [--prepare-release]
 --prepare-release also checks signed release staging prerequisites.
-Checks Linux host prerequisites without installing software, creating directories,
+Checks Linux or macOS host prerequisites without installing software, creating directories,
 contacting a release server, or executing an installer. Optional SHA-256 must come
 from an independently authenticated, owner-approved release record.
 Exit codes: 0 checks passed; 2 invalid arguments; 4 prerequisites failed.
@@ -44,31 +44,69 @@ fi
 say() { if [[ "$lang" == ar ]]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi; }
 pass() { printf '[OK] %s\n' "$1"; }
 fail() { printf '[FAIL] %s\n' "$1" >&2; failed=1; }
-say 'Vibress preflight — preview checks only, not release approval.' 'فحص Vibress المسبق — معاينة فقط، وليس اعتمادًا للإصدار.'
+run_with_timeout() {
+  local secs=$1; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=2s "${secs}s" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --kill-after=2s "${secs}s" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift; exec @ARGV' -- "$secs" "$@"
+  else
+    "$@"
+  fi
+}
 os=$(uname -s)
 arch=$(uname -m)
-if [[ "$os" == Linux ]]; then pass 'Linux'; else fail 'Linux required by this preflight'; fi
+install_hint() {
+  local tool=$1
+  if [[ "$os" == Darwin ]]; then
+    case "$tool" in
+      docker) printf '%s' 'install Docker Desktop (https://www.docker.com/products/docker-desktop/)' ;;
+      cosign|jq) printf 'brew install %s' "$tool" ;;
+      *) printf 'brew install %s' "$tool" ;;
+    esac
+  else
+    printf 'install %s using your system package manager' "$tool"
+  fi
+}
+say 'Vibress preflight — preview checks only, not release approval.' 'فحص Vibress المسبق — معاينة فقط، وليس اعتمادًا للإصدار.'
+if [[ "$os" == Linux || "$os" == Darwin ]]; then pass "$os"; else fail 'Linux or macOS (Darwin) required by this preflight'; fi
 case "$arch" in x86_64|amd64|aarch64|arm64) pass "Architecture: $arch" ;; *) fail 'Unsupported CPU architecture' ;; esac
-for tool in docker openssl curl cosign tar awk sed grep tr head df timeout; do
-  if command -v "$tool" >/dev/null 2>&1; then pass "$tool"; else fail "Missing: $tool"; fi
+for tool in docker openssl curl cosign tar awk sed grep tr head df; do
+  if command -v "$tool" >/dev/null 2>&1; then pass "$tool"; else fail "Missing: $tool ($(install_hint "$tool"))"; fi
 done
+timeout_available=0
+if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 || command -v perl >/dev/null 2>&1; then
+  timeout_available=1
+  pass 'timeout helper available'
+else
+  fail "Missing: timeout ($(install_hint coreutils))"
+fi
 hash_tool=''
 if command -v sha256sum >/dev/null 2>&1; then hash_tool=sha256sum
 elif command -v shasum >/dev/null 2>&1; then hash_tool=shasum
 else fail 'Missing SHA-256 utility (sha256sum or shasum)'; fi
 if [[ -n "$hash_tool" ]]; then pass "SHA-256: $hash_tool"; fi
 if ((prepare_release)); then
-  # The staging helper requires GNU sha256sum and these additional commands.
-  for tool in jq sha256sum mktemp rm wc chmod stat; do
-    if command -v "$tool" >/dev/null 2>&1; then pass "Release staging: $tool"; else fail "Missing release staging prerequisite: $tool"; fi
+  # Both GNU and BSD/macOS utilities are supported for release staging.
+  for tool in jq mktemp rm wc chmod stat; do
+    if command -v "$tool" >/dev/null 2>&1; then pass "Release staging: $tool"; else fail "Missing release staging prerequisite: $tool ($(install_hint "$tool"))"; fi
   done
+  if [[ -n "$hash_tool" ]]; then pass "Release staging SHA-256: $hash_tool"; fi
 fi
-if command -v docker >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+if ((timeout_available)) && command -v docker >/dev/null 2>&1; then
   # These are read-only Docker queries; they use the operator's configured context.
-  if engine=$(timeout --kill-after=2s 10s docker info --format '{{.ServerVersion}}' 2>/dev/null) && [[ "$engine" =~ ^([0-9]+)\. ]] && ((10#${BASH_REMATCH[1]} >= 24)); then
+  if engine=$(run_with_timeout 10 docker info --format '{{.ServerVersion}}' 2>/dev/null) && [[ "$engine" =~ ^([0-9]+)\. ]] && ((10#${BASH_REMATCH[1]} >= 24)); then
     pass 'Docker Engine >= 24 reachable'
-  else fail 'Docker Engine >= 24 must be reachable within 10 seconds in the selected context'; fi
-  if compose=$(timeout --kill-after=2s 10s docker compose version --short 2>/dev/null) && [[ "$compose" =~ ^v?([0-9]+)\. ]] && ((10#${BASH_REMATCH[1]} >= 2)); then
+  else
+    if [[ "$os" == Darwin ]]; then
+      fail 'Docker Engine >= 24 must be reachable within 10 seconds (ensure Docker Desktop is running)'
+    else
+      fail 'Docker Engine >= 24 must be reachable within 10 seconds in the selected context'
+    fi
+  fi
+  if compose=$(run_with_timeout 10 docker compose version --short 2>/dev/null) && [[ "$compose" =~ ^v?([0-9]+)\. ]] && ((10#${BASH_REMATCH[1]} >= 2)); then
     pass 'Docker Compose v2 or newer'
   else fail 'Docker Compose v2 or newer must respond within 10 seconds'; fi
 fi
@@ -81,13 +119,17 @@ if [[ -d "$ancestor" && -w "$ancestor" && -x "$ancestor" ]]; then pass 'Installa
 else fail 'Installation path is not accessible/writable'; fi
 # Use the candidate's minimum checks, not a sizing recommendation. Disk space
 # for Docker images and volumes can be on another filesystem.
-if command -v df >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
-  if free=$(timeout --kill-after=2s 10s df -Pk -- "$ancestor" 2>/dev/null | awk 'NR==2 {print $4}') && [[ "$free" =~ ^[0-9]+$ ]] && ((10#$free >= 5*1024*1024)); then
+if command -v df >/dev/null 2>&1 && command -v awk >/dev/null 2>&1; then
+  if free=$(run_with_timeout 10 df -Pk -- "$ancestor" 2>/dev/null | awk 'NR==2 {print $4}') && [[ "$free" =~ ^[0-9]+$ ]] && ((10#$free >= 5*1024*1024)); then
     pass 'Installation filesystem: at least 5 GiB free'
   else fail 'Installation filesystem: cannot confirm 5 GiB free'; fi
 fi
 if [[ "$os" == Linux ]] && command -v awk >/dev/null 2>&1; then
   if mem=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo) && [[ "$mem" =~ ^[0-9]+$ ]] && ((10#$mem >= 1536*1024)); then
+    pass 'Host RAM: at least 1536 MiB reported'
+  else fail 'Host RAM: cannot confirm 1536 MiB'; fi
+elif [[ "$os" == Darwin ]] && command -v sysctl >/dev/null 2>&1; then
+  if mem_bytes=$(sysctl -n hw.memsize 2>/dev/null) && [[ "$mem_bytes" =~ ^[0-9]+$ ]] && ((10#$mem_bytes >= 1536*1024*1024)); then
     pass 'Host RAM: at least 1536 MiB reported'
   else fail 'Host RAM: cannot confirm 1536 MiB'; fi
 fi
