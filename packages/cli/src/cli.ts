@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseEnvFile, runDoctor } from './doctor.js';
-import { resolveLocale, t } from './i18n.js';
+import { resolveLocale, t, type CliLocale } from './i18n.js';
 import { acquireOperationLock } from './lock.js';
 
 export const EXIT_OK = 0;
@@ -17,11 +18,113 @@ export const EXIT_PREFLIGHT = 4;
 
 const SECRET_KEY_RE = /(PASSWORD|SECRET|KEY|TOKEN|PASS|ACCESS_KEY_ID|PRIVATE_KEY|CREDENTIAL)/i;
 const URL_CRED_KEY_RE = /(DATABASE_URL|REDIS_URL|URL|URI|DSN)$/i;
-const CLI_VERSION = '0.2.0';
+const STABLE_SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const REVISION_RE = /^[0-9a-f]{40}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+function readCliVersion(): string {
+  try {
+    const raw = fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    const pkg = JSON.parse(raw) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {
+    // fallback if package.json is absent in a minimal invocation
+  }
+  return '0.2.0';
+}
+
+interface ApprovedReleaseRecord {
+  version: string;
+  tag: string;
+  channel: string;
+  revoked: boolean;
+  revision: string;
+  descriptorSha256: string;
+}
+
+interface ReleaseRegistry {
+  schemaVersion: number;
+  repository: string;
+  defaultVersion: string;
+  releases: Record<string, ApprovedReleaseRecord>;
+}
+
+function loadReleaseRegistry(): ReleaseRegistry | null {
+  try {
+    const raw = fs.readFileSync(new URL('../releases.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<ReleaseRegistry>;
+    if (
+      parsed.schemaVersion !== 1 ||
+      parsed.repository !== 'vibress/vibress' ||
+      typeof parsed.defaultVersion !== 'string' ||
+      !parsed.releases ||
+      typeof parsed.releases !== 'object'
+    ) {
+      return null;
+    }
+    return parsed as ReleaseRegistry;
+  } catch {
+    return null;
+  }
+}
+
+function resolveBundledInstallerDir(): string | null {
+  try {
+    const candidate = fileURLToPath(new URL('../installer', import.meta.url));
+    const manifestPath = path.join(candidate, 'VENDORED_FROM.json');
+    if (!isRegularNonSymlinkFile(manifestPath)) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function verifyBundledInstaller(installerDir: string): boolean {
+  try {
+    const manifestPath = path.join(installerDir, 'VENDORED_FROM.json');
+    if (!isRegularNonSymlinkFile(manifestPath)) return false;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      repository?: unknown;
+      revision?: unknown;
+      files?: Record<string, unknown>;
+    };
+    if (
+      manifest.repository !== 'vibress/installer' ||
+      typeof manifest.revision !== 'string' ||
+      !REVISION_RE.test(manifest.revision) ||
+      !manifest.files ||
+      typeof manifest.files !== 'object'
+    ) {
+      return false;
+    }
+    const requiredFiles = [
+      'bin/vibress-preflight',
+      'bin/vibress-fetch-release',
+      'bin/vibress-prepare-install',
+      'scripts/prepare_bootstrap.py',
+    ];
+    for (const rel of requiredFiles) {
+      const expected = manifest.files[rel];
+      if (typeof expected !== 'string' || !SHA256_RE.test(expected)) return false;
+      const fullPath = path.join(installerDir, rel);
+      if (!isRegularNonSymlinkFile(fullPath)) return false;
+      const actual = createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex');
+      if (actual !== expected) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const CLI_VERSION = readCliVersion();
 
 function maskSecret(key: string, value: string): string {
   if (URL_CRED_KEY_RE.test(key)) {
-    return value.replace(/:\/\/([^:@/\s]*):([^@/\s]+)@/g, '://$1:********@');
+    if (SECRET_KEY_RE.test(key)) return '********';
+    return value.replace(/:\/\/([^:@/\s]*)(?::([^@/\s]+))?@/g, (_m, user: string, pass?: string) =>
+      pass !== undefined ? `://${user}:********@` : '://********@',
+    );
   }
   if (!SECRET_KEY_RE.test(key)) return value;
   return '********';
@@ -55,24 +158,119 @@ function runCompose(installDir: string, args: string[], inherit = true): number 
   return res.status ?? 1;
 }
 
-function withLock<T>(installDir: string, operation: string, fn: () => T): T {
+function ensureInstallDir(installDir: string): void {
+  if (!fs.existsSync(installDir)) {
+    fs.mkdirSync(installDir, { recursive: true, mode: 0o700 });
+  }
+}
+
+function withLock<T>(installDir: string, operation: string, fn: () => T, onExtraCleanup?: () => void): T {
   const lock = acquireOperationLock(installDir, operation);
-  const onSignal = () => {
+  const cleanupAll = () => {
     lock.release();
+    onExtraCleanup?.();
+  };
+  const onSigint = () => {
+    cleanupAll();
     process.exit(130);
   };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  const onSigterm = () => {
+    cleanupAll();
+    process.exit(143);
+  };
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
   try {
     return fn();
   } finally {
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
     lock.release();
   }
 }
 
+function isRegularNonSymlinkFile(filePath: string): boolean {
+  try {
+    const lst = fs.lstatSync(filePath);
+    return lst.isFile() && !lst.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function validatePrivateDirectory(dirPath: string): boolean {
+  if (!path.isAbsolute(dirPath) || /[\r\n\0]/.test(dirPath)) return false;
+  try {
+    const lst = fs.lstatSync(dirPath);
+    if (!lst.isDirectory() || lst.isSymbolicLink()) return false;
+    if (typeof process.getuid === 'function' && lst.uid !== process.getuid()) return false;
+    return (lst.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function confirmInteractive(prompt: string): boolean {
+  process.stderr.write(prompt);
+  const buf = Buffer.alloc(64);
+  try {
+    const bytes = fs.readSync(0, buf, 0, buf.length, null);
+    const answer = buf.subarray(0, bytes).toString('utf8').trim().toLowerCase();
+    return answer === 'y' || answer === 'yes' || answer === 'نعم';
+  } catch {
+    return false;
+  }
+}
+
+function requireConfirmation(locale: CliLocale, yes: boolean, nonInteractive: boolean, promptKey = 'confirmPrompt', requiredKey = 'confirmRequired'): number | null {
+  if (yes) return null;
+  if (!nonInteractive && process.stdin.isTTY) {
+    if (confirmInteractive(t(locale, promptKey))) return null;
+    console.error(t(locale, 'cancelled'));
+    return EXIT_ERROR;
+  }
+  console.error(t(locale, requiredKey));
+  return EXIT_USAGE;
+}
+
+function isValidSiteUrl(raw: string): boolean {
+  if (/[\r\n\0]/.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isStandaloneVersionFlag(argv: string[]): boolean {
+  if (argv.length === 0) return false;
+  const remaining: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? '';
+    if (arg === '--json') continue;
+    if (arg === '--lang' || arg === '--locale') {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--lang=') || arg.startsWith('--locale=')) continue;
+    remaining.push(arg);
+  }
+  return remaining.length === 1 && (remaining[0] === '--version' || remaining[0] === '-v');
+}
+
 export function runCli(argv: string[]): number {
+  if (isStandaloneVersionFlag(argv)) {
+    const json = argv.includes('--json');
+    const payload = { version: CLI_VERSION, node: process.version, platform: process.platform, arch: process.arch };
+    if (json) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(`vibress v${CLI_VERSION} (node ${process.version}, ${process.platform}/${process.arch})`);
+    }
+    return EXIT_OK;
+  }
+
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
@@ -84,18 +282,30 @@ export function runCli(argv: string[]): number {
       'non-interactive': { type: 'boolean', default: false },
       'purge-data': { type: 'boolean', default: false },
       locale: { type: 'string' },
+      lang: { type: 'string' },
       service: { type: 'string' },
       tail: { type: 'string', default: '100' },
       follow: { type: 'boolean', default: false },
       'site-url': { type: 'string' },
       version: { type: 'string' },
+      revision: { type: 'string' },
+      'descriptor-sha256': { type: 'string' },
+      'installer-dir': { type: 'string' },
+      'output-parent': { type: 'string' },
+      'prepare-only': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
 
-  const locale = resolveLocale(typeof values.locale === 'string' ? values.locale : undefined);
+  const explicitLocale = typeof values.lang === 'string'
+    ? values.lang
+    : typeof values.locale === 'string'
+      ? values.locale
+      : undefined;
+  const locale = resolveLocale(explicitLocale);
   const json = Boolean(values.json);
   const yes = Boolean(values.yes);
+  const nonInteractive = Boolean(values['non-interactive']);
   const installDir = path.resolve(typeof values.dir === 'string' ? values.dir : process.cwd());
   const command = positionals[0] ?? 'help';
 
@@ -108,28 +318,7 @@ export function runCli(argv: string[]): number {
   };
 
   if (values.help || command === 'help') {
-    console.log(
-      [
-        'vibress <command> [options]',
-        '',
-        'Commands:',
-        '  install     Run verified one-command installation in --dir',
-        '  setup       Generate secure .env secrets and validate configuration',
-        '  start       Start production services',
-        '  stop        Stop production services',
-        '  restart     Restart production services',
-        '  status      Show service health and version status',
-        '  logs        View service logs (--service, --tail, --follow)',
-        '  doctor      Verify host prerequisites, Docker, disk, memory, and config',
-        '  update      Backup, pull verified images, migrate, and restart',
-        '  backup      Create an encrypted/checksummed database & content backup',
-        '  restore     Restore from a backup archive (requires --yes)',
-        '  rollback    Roll back to previous release backup (requires --yes)',
-        '  config      Inspect or update configuration (get, set, validate)',
-        '  version     Show CLI and platform version',
-        '  uninstall   Stop stack (preserves volumes unless --purge-data --yes)',
-      ].join('\n'),
-    );
+    console.log(t(locale, 'helpText'));
     return EXIT_OK;
   }
 
@@ -156,14 +345,15 @@ export function runCli(argv: string[]): number {
       }
 
       case 'setup': {
+        ensureInstallDir(installDir);
         return withLock(installDir, 'setup', () => {
           const envPath = path.join(installDir, '.env');
           const examplePath = path.join(installDir, 'infrastructure', 'env.prod.example');
           const existing = fs.existsSync(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
           const template = fs.existsSync(examplePath) ? parseEnvFile(fs.readFileSync(examplePath, 'utf8')) : {};
           const siteUrl = typeof values['site-url'] === 'string' ? values['site-url'] : existing.SITE_URL ?? 'http://localhost:8080';
-          if (/[\r\n\0]/.test(siteUrl)) {
-            console.error('Invalid --site-url: control characters not allowed');
+          if (!isValidSiteUrl(siteUrl)) {
+            console.error(t(locale, 'installInvalidSiteUrl'));
             return EXIT_USAGE;
           }
 
@@ -193,7 +383,7 @@ export function runCli(argv: string[]): number {
         const sub = positionals[1] ?? 'validate';
         const envPath = path.join(installDir, '.env');
         if (!fs.existsSync(envPath)) {
-          throw new Error(`.env not found at ${envPath}`);
+          throw new Error(`${t(locale, 'envNotFound')} ${envPath}`);
         }
         const env = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
         if (sub === 'validate') {
@@ -250,10 +440,8 @@ export function runCli(argv: string[]): number {
         });
       }
       case 'restore': {
-        if (!yes) {
-          console.error(t(locale, 'confirmRequired'));
-          return EXIT_USAGE;
-        }
+        const deny = requireConfirmation(locale, yes, nonInteractive);
+        if (deny !== null) return deny;
         const archive = positionals[1];
         if (!archive) return EXIT_USAGE;
         return withLock(installDir, 'restore', () => {
@@ -264,10 +452,8 @@ export function runCli(argv: string[]): number {
         });
       }
       case 'rollback': {
-        if (!yes) {
-          console.error(t(locale, 'confirmRequired'));
-          return EXIT_USAGE;
-        }
+        const deny = requireConfirmation(locale, yes, nonInteractive);
+        if (deny !== null) return deny;
         return withLock(installDir, 'rollback', () => {
           const backupDir = path.join(installDir, 'backups');
           if (!fs.existsSync(backupDir)) throw new Error('No backups directory found for rollback');
@@ -311,6 +497,10 @@ export function runCli(argv: string[]): number {
         });
       }
       case 'update': {
+        if (typeof values.version === 'string') {
+          console.error(t(locale, 'updateVersionUnsupported'));
+          return EXIT_USAGE;
+        }
         return withLock(installDir, 'update', () => {
           const backupScript = path.join(installDir, 'scripts', 'backup.sh');
           if (fs.existsSync(backupScript)) {
@@ -326,21 +516,250 @@ export function runCli(argv: string[]): number {
         });
       }
       case 'install': {
-        return withLock(installDir, 'install', () => {
-          const installer = path.join(installDir, 'scripts', 'install.sh');
-          if (!fs.existsSync(installer)) throw new Error(`Missing ${installer}`);
-          const args = [installer, '--dir', installDir];
-          if (yes || values['non-interactive']) args.push('--non-interactive');
-          if (typeof values['site-url'] === 'string') args.push('--site-url', values['site-url']);
-          execFileSync('bash', args, { cwd: installDir, stdio: 'inherit' });
-          return EXIT_OK;
-        });
-      }
-      case 'uninstall': {
-        if (!yes) {
-          console.error(t(locale, 'confirmRequired'));
+        const requestedVersion = typeof values.version === 'string' ? values.version : undefined;
+        const explicitRevision = typeof values.revision === 'string' ? values.revision : undefined;
+        const explicitDigest = typeof values['descriptor-sha256'] === 'string' ? values['descriptor-sha256'] : undefined;
+        const prepareOnly = Boolean(values['prepare-only']);
+        const localInstaller = path.join(installDir, 'scripts', 'install.sh');
+        const hasAnyOverride = Boolean(explicitRevision || explicitDigest);
+        const hasPins = Boolean(requestedVersion || hasAnyOverride);
+
+        // Mode A: backward-compatible local installer when scripts/install.sh exists and no pins are given
+        if (!hasPins && !prepareOnly && isRegularNonSymlinkFile(localInstaller)) {
+          return withLock(installDir, 'install', () => {
+            const args = [localInstaller, '--dir', installDir];
+            if (yes || nonInteractive) args.push('--non-interactive');
+            if (typeof values['site-url'] === 'string') {
+              if (!isValidSiteUrl(values['site-url'])) {
+                console.error(t(locale, 'installInvalidSiteUrl'));
+                return EXIT_USAGE;
+              }
+              args.push('--site-url', values['site-url']);
+            }
+            execFileSync('bash', args, { cwd: installDir, stdio: 'inherit' });
+            return EXIT_OK;
+          });
+        }
+
+        // Mode B: fresh-host verified installation via approved release records + bundled (or overridden) vibress/installer
+        if (hasAnyOverride && (!explicitRevision || !explicitDigest)) {
+          console.error(t(locale, 'installPartialPins'));
           return EXIT_USAGE;
         }
+
+        let coreVersion: string;
+        let revision: string;
+        let descriptorSha256: string;
+
+        if (explicitRevision && explicitDigest) {
+          if (!requestedVersion) {
+            console.error(t(locale, 'installPinsRequired'));
+            return EXIT_USAGE;
+          }
+          coreVersion = requestedVersion;
+          revision = explicitRevision;
+          descriptorSha256 = explicitDigest;
+        } else {
+          const registry = loadReleaseRegistry();
+          if (!registry) {
+            console.error(t(locale, 'installRegistryInvalid'));
+            return EXIT_PREFLIGHT;
+          }
+          const targetVersion = requestedVersion ?? registry.defaultVersion;
+          if (targetVersion.length > 40 || !STABLE_SEMVER_RE.test(targetVersion)) {
+            console.error(t(locale, 'installInvalidVersion'));
+            return EXIT_USAGE;
+          }
+          const record = Object.hasOwn(registry.releases, targetVersion)
+            ? registry.releases[targetVersion]
+            : undefined;
+          if (!record) {
+            console.error(`${t(locale, 'installReleaseUnapproved')}: ${targetVersion}`);
+            return EXIT_USAGE;
+          }
+          if (record.revoked) {
+            console.error(`${t(locale, 'installReleaseRevoked')}: ${targetVersion}`);
+            return EXIT_PREFLIGHT;
+          }
+          coreVersion = record.version;
+          revision = record.revision;
+          descriptorSha256 = record.descriptorSha256;
+        }
+
+        if (coreVersion.length > 40 || !STABLE_SEMVER_RE.test(coreVersion)) {
+          console.error(t(locale, 'installInvalidVersion'));
+          return EXIT_USAGE;
+        }
+        if (!REVISION_RE.test(revision)) {
+          console.error(t(locale, 'installInvalidRevision'));
+          return EXIT_USAGE;
+        }
+        if (!SHA256_RE.test(descriptorSha256)) {
+          console.error(t(locale, 'installInvalidDigest'));
+          return EXIT_USAGE;
+        }
+        const siteUrl = typeof values['site-url'] === 'string' ? values['site-url'] : undefined;
+        if (siteUrl !== undefined && !isValidSiteUrl(siteUrl)) {
+          console.error(t(locale, 'installInvalidSiteUrl'));
+          return EXIT_USAGE;
+        }
+
+        const installerDirOverride = typeof values['installer-dir'] === 'string'
+          ? values['installer-dir']
+          : process.env.VIBRESS_INSTALLER_DIR;
+        let installerDir: string;
+        if (installerDirOverride) {
+          installerDir = path.resolve(installerDirOverride);
+        } else {
+          const bundled = resolveBundledInstallerDir();
+          if (!bundled) {
+            console.error(t(locale, 'installInstallerRequired'));
+            return EXIT_PREFLIGHT;
+          }
+          if (!verifyBundledInstaller(bundled)) {
+            console.error(t(locale, 'installInstallerTampered'));
+            return EXIT_PREFLIGHT;
+          }
+          installerDir = bundled;
+        }
+        const prepareScript = path.join(installerDir, 'bin', 'vibress-prepare-install');
+        if (!isRegularNonSymlinkFile(prepareScript)) {
+          console.error(`${t(locale, 'installInstallerRequired')} (missing ${prepareScript})`);
+          return EXIT_PREFLIGHT;
+        }
+
+        const explicitOutputParent = typeof values['output-parent'] === 'string'
+          ? path.resolve(values['output-parent'])
+          : undefined;
+        if (prepareOnly && !explicitOutputParent) {
+          console.error(t(locale, 'installOutputParentRequired'));
+          return EXIT_USAGE;
+        }
+        if (explicitOutputParent !== undefined && !validatePrivateDirectory(explicitOutputParent)) {
+          console.error(t(locale, 'installOutputParentInvalid'));
+          return EXIT_PREFLIGHT;
+        }
+
+        if (!prepareOnly) {
+          const deny = requireConfirmation(locale, yes || nonInteractive, nonInteractive, 'installConfirmPrompt', 'installConfirmRequired');
+          if (deny !== null) return deny;
+        }
+
+        let createdTempParent: string | null = null;
+        const cleanupTemp = () => {
+          if (createdTempParent) {
+            try {
+              fs.rmSync(createdTempParent, { recursive: true, force: true });
+            } catch {
+              // best-effort cleanup
+            }
+            createdTempParent = null;
+          }
+        };
+        const onSigint = () => {
+          cleanupTemp();
+          process.exit(130);
+        };
+        const onSigterm = () => {
+          cleanupTemp();
+          process.exit(143);
+        };
+        process.once('SIGINT', onSigint);
+        process.once('SIGTERM', onSigterm);
+
+        try {
+          const outputParent = explicitOutputParent ?? (() => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-install-'));
+            fs.chmodSync(dir, 0o700);
+            createdTempParent = dir;
+            return dir;
+          })();
+
+          const prepareArgs = [
+            prepareScript,
+            '--dir', installDir,
+            '--version', coreVersion,
+            '--revision', revision,
+            '--descriptor-sha256', descriptorSha256,
+            '--output-parent', outputParent,
+            '--lang', locale,
+            '--bootstrap',
+          ];
+
+          const prepResult = spawnSync('bash', prepareArgs, {
+            cwd: installerDir,
+            stdio: ['ignore', 'pipe', 'inherit'],
+            encoding: 'utf8',
+          });
+          if (prepResult.status !== 0) {
+            return prepResult.status ?? EXIT_ERROR;
+          }
+          const bootstrapDir = (prepResult.stdout ?? '').trim();
+          if (!bootstrapDir || !path.isAbsolute(bootstrapDir) || /[\r\n\0]/.test(bootstrapDir)) {
+            console.error(t(locale, 'installBootstrapMissing'));
+            return EXIT_ERROR;
+          }
+          if (!validatePrivateDirectory(bootstrapDir)) {
+            console.error(t(locale, 'installOutputParentInvalid'));
+            return EXIT_ERROR;
+          }
+
+          if (prepareOnly) {
+            emit(
+              {
+                ok: true,
+                mode: 'prepare-only',
+                version: coreVersion,
+                revision,
+                descriptorSha256,
+                installDir,
+                bootstrapDir,
+              },
+              `${t(locale, 'installPreparedOnly')}: ${bootstrapDir}`,
+            );
+            return EXIT_OK;
+          }
+
+          const bootstrapScript = path.join(bootstrapDir, 'bootstrap-install.sh');
+          if (!isRegularNonSymlinkFile(bootstrapScript)) {
+            console.error(`${t(locale, 'installBootstrapMissing')}: ${bootstrapScript}`);
+            return EXIT_ERROR;
+          }
+
+          ensureInstallDir(installDir);
+          process.off('SIGINT', onSigint);
+          process.off('SIGTERM', onSigterm);
+          return withLock(installDir, 'install', () => {
+            const coreArgs = [
+              bootstrapScript,
+              '--dir', installDir,
+              '--bundle-dir', bootstrapDir,
+              '--version', coreVersion,
+            ];
+            if (yes || nonInteractive) coreArgs.push('--non-interactive');
+            if (siteUrl !== undefined) coreArgs.push('--site-url', siteUrl);
+            const runResult = spawnSync('bash', coreArgs, {
+              cwd: installDir,
+              stdio: 'inherit',
+            });
+            if (runResult.status !== 0) {
+              return runResult.status ?? EXIT_ERROR;
+            }
+            emit(
+              { ok: true, version: coreVersion, revision, installDir },
+              `${t(locale, 'installComplete')}: ${installDir}`,
+            );
+            return EXIT_OK;
+          }, cleanupTemp);
+        } finally {
+          process.off('SIGINT', onSigint);
+          process.off('SIGTERM', onSigterm);
+          cleanupTemp();
+        }
+      }
+      case 'uninstall': {
+        const deny = requireConfirmation(locale, yes, nonInteractive);
+        if (deny !== null) return deny;
         return withLock(installDir, 'uninstall', () => {
           const purge = Boolean(values['purge-data']);
           const args = purge ? ['down', '--volumes', '--remove-orphans'] : ['down', '--remove-orphans'];

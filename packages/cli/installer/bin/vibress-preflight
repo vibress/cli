@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Read-only preflight for the forthcoming Core signed distribution.
+set -euo pipefail
+lang=en
+install_dir=/opt/vibress
+installer=''
+expected=''
+failed=0
+prepare_release=0
+usage() {
+  cat <<'HELP'
+Usage: bash bin/vibress-preflight [--lang en|ar] [--dir /absolute/path]
+       [--installer FILE --sha256 TRUSTED_SHA256] [--prepare-release]
+--prepare-release also checks signed release staging prerequisites.
+Checks Linux host prerequisites without installing software, creating directories,
+contacting a release server, or executing an installer. Optional SHA-256 must come
+from an independently authenticated, owner-approved release record.
+Exit codes: 0 checks passed; 2 invalid arguments; 4 prerequisites failed.
+HELP
+}
+invalid() { printf '%s\n' 'Invalid arguments. See --help.' >&2; exit 2; }
+while (($#)); do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --prepare-release) prepare_release=1; shift ;;
+    --lang|--dir|--installer|--sha256)
+      (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || invalid
+      case "$1" in
+        --lang) lang=$2 ;;
+        --dir) install_dir=$2 ;;
+        --installer) installer=$2 ;;
+        --sha256) expected=$2 ;;
+      esac
+      shift 2 ;;
+    *) invalid ;;
+  esac
+done
+[[ "$lang" == en || "$lang" == ar ]] || invalid
+[[ "$install_dir" == /* && ! "$install_dir" =~ [[:cntrl:]] ]] || invalid
+[[ ! "$installer" =~ [[:cntrl:]] ]] || invalid
+if [[ -n "$installer" || -n "$expected" ]]; then
+  [[ -n "$installer" && "$expected" =~ ^[0-9a-f]{64}$ ]] || invalid
+fi
+say() { if [[ "$lang" == ar ]]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi; }
+pass() { printf '[OK] %s\n' "$1"; }
+fail() { printf '[FAIL] %s\n' "$1" >&2; failed=1; }
+say 'Vibress preflight — preview checks only, not release approval.' 'فحص Vibress المسبق — معاينة فقط، وليس اعتمادًا للإصدار.'
+os=$(uname -s)
+arch=$(uname -m)
+if [[ "$os" == Linux ]]; then pass 'Linux'; else fail 'Linux required by this preflight'; fi
+case "$arch" in x86_64|amd64|aarch64|arm64) pass "Architecture: $arch" ;; *) fail 'Unsupported CPU architecture' ;; esac
+for tool in docker openssl curl cosign tar awk sed grep tr head df timeout; do
+  if command -v "$tool" >/dev/null 2>&1; then pass "$tool"; else fail "Missing: $tool"; fi
+done
+hash_tool=''
+if command -v sha256sum >/dev/null 2>&1; then hash_tool=sha256sum
+elif command -v shasum >/dev/null 2>&1; then hash_tool=shasum
+else fail 'Missing SHA-256 utility (sha256sum or shasum)'; fi
+if [[ -n "$hash_tool" ]]; then pass "SHA-256: $hash_tool"; fi
+if ((prepare_release)); then
+  # The staging helper requires GNU sha256sum and these additional commands.
+  for tool in jq sha256sum mktemp rm wc chmod stat; do
+    if command -v "$tool" >/dev/null 2>&1; then pass "Release staging: $tool"; else fail "Missing release staging prerequisite: $tool"; fi
+  done
+fi
+if command -v docker >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+  # These are read-only Docker queries; they use the operator's configured context.
+  if engine=$(timeout --kill-after=2s 10s docker info --format '{{.ServerVersion}}' 2>/dev/null) && [[ "$engine" =~ ^([0-9]+)\. ]] && ((10#${BASH_REMATCH[1]} >= 24)); then
+    pass 'Docker Engine >= 24 reachable'
+  else fail 'Docker Engine >= 24 must be reachable within 10 seconds in the selected context'; fi
+  if compose=$(timeout --kill-after=2s 10s docker compose version --short 2>/dev/null) && [[ "$compose" =~ ^v?([0-9]+)\. ]] && ((10#${BASH_REMATCH[1]} >= 2)); then
+    pass 'Docker Compose v2 or newer'
+  else fail 'Docker Compose v2 or newer must respond within 10 seconds'; fi
+fi
+# Check the nearest existing ancestor; do not create the requested directory.
+ancestor=$install_dir
+while [[ ! -e "$ancestor" && ! -L "$ancestor" && "$ancestor" != / ]]; do
+  ancestor=${ancestor%/*}; ancestor=${ancestor:-/}
+done
+if [[ -d "$ancestor" && -w "$ancestor" && -x "$ancestor" ]]; then pass 'Installation path has an accessible writable ancestor'
+else fail 'Installation path is not accessible/writable'; fi
+# Use the candidate's minimum checks, not a sizing recommendation. Disk space
+# for Docker images and volumes can be on another filesystem.
+if command -v df >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+  if free=$(timeout --kill-after=2s 10s df -Pk -- "$ancestor" 2>/dev/null | awk 'NR==2 {print $4}') && [[ "$free" =~ ^[0-9]+$ ]] && ((10#$free >= 5*1024*1024)); then
+    pass 'Installation filesystem: at least 5 GiB free'
+  else fail 'Installation filesystem: cannot confirm 5 GiB free'; fi
+fi
+if [[ "$os" == Linux ]] && command -v awk >/dev/null 2>&1; then
+  if mem=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo) && [[ "$mem" =~ ^[0-9]+$ ]] && ((10#$mem >= 1536*1024)); then
+    pass 'Host RAM: at least 1536 MiB reported'
+  else fail 'Host RAM: cannot confirm 1536 MiB'; fi
+fi
+if [[ -n "$installer" ]]; then
+  if [[ ! -f "$installer" || ! -r "$installer" ]]; then fail 'Installer file is not a readable regular file'
+  elif [[ -n "$hash_tool" ]]; then
+    # Hash stdin rather than parse a filename (which may contain spaces).
+    if [[ "$hash_tool" == sha256sum ]]; then digest=$(sha256sum < "$installer") || digest=''
+    else digest=$(shasum -a 256 < "$installer") || digest=''; fi
+    if [[ "${digest%% *}" == "$expected" ]]; then pass 'Local installer SHA-256 matches supplied digest'
+    else fail 'Installer SHA-256 mismatch'; fi
+  fi
+fi
+say 'Check Docker storage, cgroup limits, TLS, backups and release-specific requirements separately.' 'تحقق بشكل منفصل من تخزين Docker وحدود الذاكرة وTLS والنسخ الاحتياطية ومتطلبات الإصدار.'
+if ((failed)); then
+  say 'Preflight failed. No installation was attempted.' 'فشل الفحص المسبق. لم تُجرَ أي محاولة تثبيت.' >&2
+  exit 4
+fi
+say 'Preflight passed. No installation was attempted; signed release verification remains required.' 'نجح الفحص المسبق. لم يُنفّذ التثبيت، ولا يزال التحقق من الإصدار الموقّع إلزاميًا.'

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p packages/cli/tsconfig.json",
+    "build": "tsc -p packages/cli/tsconfig.json && node -e \"import('node:fs').then(fs => fs.chmodSync('packages/cli/dist/cli.js', 0o755))\"",
     "typecheck": "tsc -p packages/cli/tsconfig.json --noEmit",
     "test:ts": "vitest run --root packages/cli"
   },

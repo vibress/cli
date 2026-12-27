@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Thin operator entrypoint; preparation only, never extracts or executes a release.
+set -euo pipefail
+version='' revision='' descriptor_pin='' output_parent='' install_dir=/opt/vibress lang=en bootstrap=0
+usage() {
+  cat <<'HELP'
+Usage: bash bin/vibress-prepare-install --version X.Y.Z --revision SHA40
+       --descriptor-sha256 SHA256 --output-parent /existing/private/directory
+       [--dir /absolute/install/path] [--lang en|ar] [--bootstrap]
+Runs read-only preflight, then stages an independently approved signed release.
+Requires a current authenticated approval. Does not extract or install anything by default.
+--bootstrap additionally prepares a private copy of the verified Core script; never executes it.
+Exit codes: 0 prepared; 1 staging failed; 2 invalid input; 4 prerequisites failed.
+HELP
+}
+invalid() { printf '%s\n' 'Invalid arguments. See --help.' >&2; exit 2; }
+declare -A seen=()
+while (($#)); do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --bootstrap) ((bootstrap == 0)) || invalid; bootstrap=1; shift ;;
+    --version|--revision|--descriptor-sha256|--output-parent|--dir|--lang)
+      (($# >= 2)) && [[ -n "$2" && "$2" != --* && -z "${seen[$1]:-}" ]] || invalid
+      seen[$1]=1
+      case "$1" in
+        --version) version=$2 ;;
+        --revision) revision=$2 ;;
+        --descriptor-sha256) descriptor_pin=$2 ;;
+        --output-parent) output_parent=$2 ;;
+        --dir) install_dir=$2 ;;
+        --lang) lang=$2 ;;
+      esac
+      shift 2 ;;
+    *) invalid ;;
+  esac
+done
+# Reject incomplete or ambiguous requests before contacting Docker or the network.
+[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${#version} -le 40 ]] || invalid
+[[ "$revision" =~ ^[0-9a-f]{40}$ && "$descriptor_pin" =~ ^[0-9a-f]{64}$ ]] || invalid
+[[ "$output_parent" == /* && ! "$output_parent" =~ [[:cntrl:]] ]] || invalid
+[[ "$install_dir" == /* && ! "$install_dir" =~ [[:cntrl:]] && "$lang" =~ ^(en|ar)$ ]] || invalid
+# Resolve sibling scripts from this reviewed checkout, not PATH or caller CWD.
+script_dir=${BASH_SOURCE[0]%/*}
+[[ "$script_dir" != "${BASH_SOURCE[0]}" ]] || script_dir=.
+script_dir=$(CDPATH= cd -- "$script_dir" && pwd -P) || exit 4
+for helper in vibress-preflight vibress-fetch-release; do
+  [[ -f "$script_dir/$helper" && -r "$script_dir/$helper" ]] || { printf 'Missing helper: %s\n' "$helper" >&2; exit 4; }
+done
+# In opt-in mode, check the additional local tool before any network activity.
+if ((bootstrap)); then
+  bootstrap_helper="$script_dir/../scripts/prepare_bootstrap.py"
+  [[ -f "$bootstrap_helper" && -r "$bootstrap_helper" ]] || { printf '%s\n' 'Missing bootstrap helper.' >&2; exit 4; }
+  command -v python3 >/dev/null 2>&1 && python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
+    printf '%s\n' 'Bootstrap preparation requires Python 3.11+.' >&2; exit 4;
+  }
+fi
+# Preserve the existing default output and exit behavior.
+"$BASH" "$script_dir/vibress-preflight" --dir "$install_dir" --lang "$lang" --prepare-release >&2
+fetch_args=(--version "$version" --revision "$revision" --descriptor-sha256 "$descriptor_pin" --output-parent "$output_parent" --lang "$lang")
+if ((!bootstrap)); then
+  exec "$BASH" "$script_dir/vibress-fetch-release" "${fetch_args[@]}"
+fi
+stage=$("$BASH" "$script_dir/vibress-fetch-release" "${fetch_args[@]}") || exit "$?"
+# The trusted staging helper returns one absolute path. Keep verified staging
+# on handoff failure so the operator can inspect/retry without another download.
+[[ "$stage" == /* && ! "$stage" =~ [[:cntrl:]] ]] || { printf '%s\n' 'Invalid staging helper output.' >&2; exit 1; }
+if [[ "$lang" == ar ]]; then
+  printf 'مجلد الحزمة المتحقق منها: %s\n' "$stage" >&2
+else
+  printf 'Verified release stage: %s\n' "$stage" >&2
+fi
+exec python3 -I -B "$bootstrap_helper" --stage "$stage" --output-parent "$output_parent" \
+  --version "$version" --revision "$revision" --descriptor-sha256 "$descriptor_pin"
