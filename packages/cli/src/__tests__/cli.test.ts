@@ -169,3 +169,168 @@ test('compiled CLI entrypoint emits version JSON on ordinary, spaced, #, %, and 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('standalone --version / -v flags emit CLI version while install --version passes pin', () => {
+  assert.equal(runCli(['--version']), EXIT_OK);
+  assert.equal(runCli(['--version', '--json']), EXIT_OK);
+  assert.equal(runCli(['-v']), EXIT_OK);
+  assert.equal(runCli(['--help', '--lang', 'ar']), EXIT_OK);
+});
+
+test('setup creates nonexistent nested --dir and doctor checks ancestor disk space', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-nested-'));
+  const nested = path.join(root, 'a', 'b', 'vibress');
+  try {
+    const docCode = runCli(['doctor', '--dir', nested, '--lang', 'ar', '--json']);
+    assert.ok(docCode === EXIT_OK || docCode === EXIT_PREFLIGHT);
+    assert.equal(fs.existsSync(nested), false);
+
+    assert.equal(runCli(['setup', '--dir', nested, '--site-url', 'https://example.org', '--json']), EXIT_OK);
+    const envPath = path.join(nested, '.env');
+    assert.equal(fs.statSync(envPath).mode & 0o777, 0o600);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('update rejects unbundled --version flag', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-upd-ver-'));
+  try {
+    assert.equal(runCli(['update', '--dir', dir, '--version', '0.2.0']), EXIT_USAGE);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fresh-host install validates pins, installer checkout, and private output parent', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-inst-val-'));
+  const installDir = path.join(root, 'target');
+  const publicParent = path.join(root, 'public');
+  const installerDir = path.join(root, 'installer');
+  fs.mkdirSync(publicParent, { mode: 0o755 });
+  fs.mkdirSync(path.join(installerDir, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(installerDir, 'bin', 'vibress-prepare-install'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  const rev = 'a'.repeat(40);
+  const sha = 'b'.repeat(64);
+  try {
+    // Missing pins
+    assert.equal(runCli(['install', '--dir', installDir]), EXIT_USAGE);
+    // Unpinned latest rejected
+    assert.equal(runCli(['install', '--dir', installDir, '--version', 'latest', '--revision', rev, '--descriptor-sha256', sha]), EXIT_USAGE);
+    // Invalid revision
+    assert.equal(runCli(['install', '--dir', installDir, '--version', '0.2.0', '--revision', 'bad', '--descriptor-sha256', sha]), EXIT_USAGE);
+    // Invalid digest
+    assert.equal(runCli(['install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', 'bad']), EXIT_USAGE);
+    // Invalid site URL
+    assert.equal(
+      runCli(['install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha, '--site-url', 'ftp://example.org']),
+      EXIT_USAGE,
+    );
+    // Missing installer-dir
+    assert.equal(
+      runCli(['install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha, '--non-interactive']),
+      EXIT_PREFLIGHT,
+    );
+    // --prepare-only requires --output-parent
+    assert.equal(
+      runCli([
+        'install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha,
+        '--installer-dir', installerDir, '--prepare-only',
+      ]),
+      EXIT_USAGE,
+    );
+    // Non-private --output-parent rejected
+    assert.equal(
+      runCli([
+        'install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha,
+        '--installer-dir', installerDir, '--output-parent', publicParent, '--prepare-only',
+      ]),
+      EXIT_PREFLIGHT,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fresh-host install integrates vibress/installer prepare-only and full execution', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-inst-ok-'));
+  const installDir = path.join(root, 'target');
+  const outputParent = path.join(root, 'private-stage');
+  const installerDir = path.join(root, 'installer');
+  const prepLog = path.join(root, 'prep-args.txt');
+  const bootLog = path.join(root, 'boot-args.txt');
+  const bootDir = path.join(root, 'bootstrap-out');
+  fs.mkdirSync(outputParent, { mode: 0o700 });
+  fs.chmodSync(outputParent, 0o700);
+  fs.mkdirSync(bootDir, { mode: 0o700 });
+  fs.mkdirSync(path.join(installerDir, 'bin'), { recursive: true });
+  fs.writeFileSync(
+    path.join(installerDir, 'bin', 'vibress-prepare-install'),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${prepLog}"\nprintf '%s\\n' "${bootDir}"\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    path.join(bootDir, 'bootstrap-install.sh'),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${bootLog}"\n`,
+    { mode: 0o755 },
+  );
+  const rev = '1'.repeat(40);
+  const sha = '2'.repeat(64);
+  try {
+    // 1. Prepare-only does not invoke bootstrap-install.sh
+    assert.equal(
+      runCli([
+        'install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha,
+        '--installer-dir', installerDir, '--output-parent', outputParent, '--lang', 'ar', '--prepare-only', '--json',
+      ]),
+      EXIT_OK,
+    );
+    const prepArgs = fs.readFileSync(prepLog, 'utf8').trim().split('\n');
+    assert.ok(prepArgs.includes('--bootstrap'));
+    assert.ok(prepArgs.includes('ar'));
+    assert.ok(prepArgs.includes(rev));
+    assert.ok(prepArgs.includes(sha));
+    assert.equal(fs.existsSync(bootLog), false);
+
+    // 2. Full non-interactive install runs bootstrap-install.sh with pinned args
+    assert.equal(
+      runCli([
+        'install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha,
+        '--installer-dir', installerDir, '--site-url', 'https://cms.example.org', '--non-interactive', '--json',
+      ]),
+      EXIT_OK,
+    );
+    const bootArgs = fs.readFileSync(bootLog, 'utf8').trim().split('\n');
+    assert.ok(bootArgs.includes('--dir'));
+    assert.ok(bootArgs.includes(installDir));
+    assert.ok(bootArgs.includes('--bundle-dir'));
+    assert.ok(bootArgs.includes(bootDir));
+    assert.ok(bootArgs.includes('--version'));
+    assert.ok(bootArgs.includes('0.2.0'));
+    assert.ok(bootArgs.includes('--non-interactive'));
+    assert.ok(bootArgs.includes('https://cms.example.org'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('mode A local install.sh remains backward compatible without pins', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-inst-local-'));
+  const scripts = path.join(dir, 'scripts');
+  const argsFile = path.join(dir, 'local-args.txt');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(
+    path.join(scripts, 'install.sh'),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "${argsFile}"\n`,
+    { mode: 0o755 },
+  );
+  try {
+    assert.equal(runCli(['install', '--dir', dir, '--non-interactive', '--site-url', 'https://example.org']), EXIT_OK);
+    const args = fs.readFileSync(argsFile, 'utf8').trim().split('\n');
+    assert.ok(args.includes('--dir'));
+    assert.ok(args.includes('--non-interactive'));
+    assert.ok(args.includes('https://example.org'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

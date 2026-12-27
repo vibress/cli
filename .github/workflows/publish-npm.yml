@@ -1,0 +1,158 @@
+name: Publish @vibress/cli to npm
+
+# Protected manual publishing workflow using npm OIDC Trusted Publishing and provenance.
+# - No permanent NPM_TOKEN secrets are stored or used.
+# - Default dist-tag is 'next' and default dry_run is true.
+# - Promoting to 'latest' requires an explicit confirmation string AND a non-prerelease version.
+# - Publication requires explicit approval in the protected 'npm-publish' GitHub Environment.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact @vibress/cli version matching packages/cli/package.json (e.g. 0.2.0 or 0.2.0-rc.1)'
+        required: true
+        type: string
+      dist_tag:
+        description: 'npm dist-tag (never defaults to latest)'
+        required: true
+        default: next
+        type: choice
+        options:
+          - next
+          - rc
+          - alpha
+          - beta
+          - latest
+      dry_run:
+        description: 'Run npm publish --dry-run only (do not publish to npmjs.com)'
+        required: true
+        default: true
+        type: boolean
+      confirm_promote_latest:
+        description: 'Required ONLY when dist_tag is latest: must equal PROMOTE_LATEST_<version>'
+        required: false
+        default: ''
+        type: string
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tarball_sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.3'
+      - name: Validate version and dist-tag safety gates
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_CONFIRM_LATEST: ${{ inputs.confirm_promote_latest }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.env.INPUT_VERSION;
+            const tag = process.env.INPUT_DIST_TAG;
+            const confirm = process.env.INPUT_CONFIRM_LATEST;
+            if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(ver)) {
+              throw new Error(`Invalid SemVer version: ${ver}`);
+            }
+            const pkg = JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8"));
+            if (pkg.name !== "@vibress/cli") throw new Error(`Unexpected package name: ${pkg.name}`);
+            if (pkg.version !== ver) throw new Error(`Version mismatch: package.json=${pkg.version}, input=${ver}`);
+            if (pkg.private === true) throw new Error("packages/cli/package.json must not have private: true");
+            if (tag === "latest") {
+              if (ver.includes("-")) throw new Error("Pre-release versions must never be promoted to latest");
+              if (confirm !== `PROMOTE_LATEST_${ver}`) {
+                throw new Error(`Promoting to latest requires confirm_promote_latest=PROMOTE_LATEST_${ver}`);
+              }
+            }
+            console.log(`Validated @vibress/cli@${ver} for dist-tag=${tag}`);
+          '
+      - name: Install devDependencies
+        run: npm ci
+      - name: Typecheck, build, and test @vibress/cli
+        run: |
+          npm run typecheck
+          npm run build
+          npm run test:ts
+      - name: Validate packaging and contract invariants
+        run: |
+          python3 -B scripts/test-package-cli.py
+          python3 -B -m unittest discover -s tests -v
+      - name: Pack @vibress/cli tarball and record SHA-256
+        id: pack
+        run: |
+          mkdir -p dist-tarball
+          (cd packages/cli && npm pack --pack-destination ../../dist-tarball)
+          TARBALL="$(find dist-tarball -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          tar -tzf "$TARBALL" | sort
+          sha256sum "$TARBALL" | tee dist-tarball/SHA256SUMS
+          DIGEST="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          echo "sha256=$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Upload verified tarball artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vibress-cli-npm-tarball
+          path: dist-tarball/
+          retention-days: 14
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.22.3'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Download verified tarball artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: vibress-cli-npm-tarball
+          path: dist-tarball
+      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const v = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+            const [maj, min, pat] = v.split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) throw new Error(`npm ${v} is older than 11.5.1 required for OIDC Trusted Publishing`);
+            console.log(`npm ${v} supports OIDC Trusted Publishing`);
+          '
+      - name: Verify tarball checksum against verify job output
+        env:
+          EXPECTED_SHA256: ${{ needs.verify.outputs.tarball_sha256 }}
+        run: |
+          TARBALL="$(find dist-tarball -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          ACTUAL_SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          test "$ACTUAL_SHA256" = "$EXPECTED_SHA256"
+          (cd dist-tarball && sha256sum -c SHA256SUMS)
+      - name: Publish @vibress/cli via OIDC Trusted Publishing with provenance
+        env:
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          TARBALL="$(find dist-tarball -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            npm publish "$TARBALL" --access public --tag "$INPUT_DIST_TAG" --dry-run
+          else
+            npm publish "$TARBALL" --access public --provenance --tag "$INPUT_DIST_TAG"
+          fi

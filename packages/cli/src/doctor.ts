@@ -79,12 +79,16 @@ export function runDoctor(installDir: string): DoctorReport {
   });
 
   try {
-    const stat = fs.statfsSync(installDir);
+    let probePath = installDir;
+    while (!fs.existsSync(probePath) && path.dirname(probePath) !== probePath) {
+      probePath = path.dirname(probePath);
+    }
+    const stat = fs.statfsSync(probePath);
     const freeGb = (Number(stat.bavail) * Number(stat.bsize)) / (1024 ** 3);
     checks.push({
       name: 'disk',
       status: freeGb >= 20 ? 'pass' : freeGb >= 5 ? 'warn' : 'fail',
-      detail: `${freeGb.toFixed(1)} GiB available`,
+      detail: `${freeGb.toFixed(1)} GiB available${probePath !== installDir ? ` (via ${probePath})` : ''}`,
     });
   } catch {
     checks.push({ name: 'disk', status: 'warn', detail: 'unable to statfs install directory' });

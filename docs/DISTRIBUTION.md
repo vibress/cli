@@ -31,3 +31,12 @@ release owner before implementation of public distribution.
 
 - **Single Core implementation & packaging authority:** `packages/cli` and `scripts/package-cli.py` in Core (`vibress/vibress`) remain the sole authoritative CLI implementation and deterministic archive builder until the publication freeze is explicitly lifted. Core's `package.json` and `packages/cli/package.json` versions must match the exact release tag (for example, `0.2.0` for `v0.2.0`; legacy pre-reset candidates used `1.2.0-rc.*`) before cutting a signed release.
 - **Stripe-free installation compatibility:** Operator CLI workflows (`version`, `doctor`, `status`, `backup`, `restore`, `update`) operate against standard Stripe-free Core installations without requiring or injecting synthetic Stripe credentials (`STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET`).
+
+## Official npm publication (OIDC Trusted Publishing — pre-authorization)
+
+The `packages/cli` package is prepared for official public distribution as `@vibress/cli` via `.github/workflows/publish-npm.yml`.
+
+- **No permanent npm tokens:** Publishing uses GitHub Actions OIDC Trusted Publishing (`id-token: write`) with automatic provenance attestations on Node.js `24.22.3` / npm `>= 11.5.1`.
+- **Safe defaults:** The workflow is `workflow_dispatch` only, defaults to `dist_tag: next` and `dry_run: true`, requires the protected `npm-publish` GitHub Environment, blocks pre-release promotion to `latest`, and requires explicit `confirm_promote_latest=PROMOTE_LATEST_<version>` to promote to `latest`.
+- **Independent versioning:** `@vibress/cli` reports its version dynamically from `packages/cli/package.json`. Fresh-host `vibress install` always requires explicit Core release pins (`--version`, `--revision`, `--descriptor-sha256`) and delegates verification to a reviewed `vibress/installer` checkout (`bin/vibress-prepare-install --bootstrap`).
+- **Governance status:** `PRODUCTION_NO_GO`, `RISK_ACCEPTANCE_NONE`, and all existing feature holds remain in force until formally authorized by the Project Owner. No npm publication or release tag is authorized by this document.
