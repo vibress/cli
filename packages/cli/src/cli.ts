@@ -90,12 +90,38 @@ function resolveProbeBase(installDir: string, siteUrl: string, explicitPort?: st
   return `http://127.0.0.1:${resolveGatewayPort(installDir, explicitPort)}`;
 }
 
-function persistPortInEnv(installDir: string, port: string): void {
+function resolveComposeProjectName(installDir: string): string {
+  if (process.env.COMPOSE_PROJECT_NAME && /^[a-z0-9][a-z0-9_-]*$/i.test(process.env.COMPOSE_PROJECT_NAME)) {
+    return process.env.COMPOSE_PROJECT_NAME;
+  }
+  const envPath = path.join(installDir, '.env');
+  if (isRegularNonSymlinkFile(envPath)) {
+    const fileEnv = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
+    if (fileEnv.COMPOSE_PROJECT_NAME && /^[a-z0-9][a-z0-9_-]*$/i.test(fileEnv.COMPOSE_PROJECT_NAME)) {
+      return fileEnv.COMPOSE_PROJECT_NAME;
+    }
+  }
+  const resolved = path.resolve(installDir);
+  const base = path.basename(resolved).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'site';
+  const hash = createHash('sha256').update(resolved).digest('hex').slice(0, 6);
+  return `vibress-${base}-${hash}`;
+}
+
+function persistEnvKeys(installDir: string, updates: Record<string, string>, preserveExisting = true): void {
   const envPath = path.join(installDir, '.env');
   if (!isRegularNonSymlinkFile(envPath)) return;
   const content = fs.readFileSync(envPath, 'utf8');
-  const lines = content.split(/\r?\n/).filter((l) => l.length > 0 && !l.startsWith('VIBRESS_PORT='));
-  lines.push(`VIBRESS_PORT=${port}`);
+  const existing = parseEnvFile(content);
+  const lines = content.split(/\r?\n/).filter((l) => l.length > 0);
+  for (const [key, value] of Object.entries(updates)) {
+    if (preserveExisting && Object.hasOwn(existing, key) && existing[key]) continue;
+    const filteredIdx = lines.findIndex((l) => l.startsWith(`${key}=`));
+    if (filteredIdx >= 0) {
+      lines[filteredIdx] = `${key}=${value}`;
+    } else {
+      lines.push(`${key}=${value}`);
+    }
+  }
   fs.writeFileSync(envPath, `${lines.join('\n')}\n`, { mode: 0o600 });
   fs.chmodSync(envPath, 0o600);
 }
@@ -143,13 +169,63 @@ function probeHttpOk(url: string): boolean {
   return code === '200' || code === '302' || code === '307';
 }
 
+function checkComposeServiceHealth(installDir: string, projectName: string): { ok: boolean; healthy: number; total: number; failing: string[] } {
+  const composeFile = resolveComposeFile(installDir);
+  const res = spawnSync('docker', ['compose', '-p', projectName, '-f', composeFile, 'ps', '--format', 'json'], {
+    cwd: installDir,
+    env: { ...loadInstallEnv(installDir), COMPOSE_PROJECT_NAME: projectName },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (res.status !== 0) return { ok: false, healthy: 0, total: 0, failing: ['docker compose ps'] };
+  const raw = (res.stdout ?? '').trim();
+  if (!raw) return { ok: false, healthy: 0, total: 0, failing: ['no services'] };
+  const entries: Array<{ Service?: string; State?: string; Health?: string; ExitCode?: number }> = [];
+  if (raw.startsWith('[')) {
+    try {
+      const arr = JSON.parse(raw) as unknown;
+      if (Array.isArray(arr)) entries.push(...(arr as typeof entries));
+    } catch {
+      return { ok: false, healthy: 0, total: 0, failing: ['invalid compose ps json'] };
+    }
+  } else {
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        entries.push(JSON.parse(line) as (typeof entries)[number]);
+      } catch {
+        // skip malformed line
+      }
+    }
+  }
+  const failing: string[] = [];
+  let healthy = 0;
+  let total = 0;
+  for (const e of entries) {
+    const svc = e.Service ?? 'unknown';
+    if (svc === 'migrate') {
+      if (e.State === 'exited' && e.ExitCode !== 0) failing.push(`migrate(exit ${String(e.ExitCode)})`);
+      continue;
+    }
+    total += 1;
+    if (e.State === 'running' && (e.Health === 'healthy' || !e.Health)) {
+      healthy += 1;
+    } else {
+      failing.push(`${svc}(${e.State ?? 'unknown'}${e.Health ? `/${e.Health}` : ''})`);
+    }
+  }
+  return { ok: total > 0 && failing.length === 0, healthy, total, failing };
+}
+
 interface ReadinessResult {
   ready: boolean;
+  healthy: number;
+  total: number;
   failedChecks: string[];
   setupState: 'incomplete' | 'complete' | 'unknown';
 }
 
-function waitForInstallReadiness(installDir: string, siteUrl: string, explicitPort?: string, timeoutSec = 90): ReadinessResult {
+function waitForInstallReadiness(installDir: string, siteUrl: string, projectName: string, explicitPort?: string, timeoutSec = 90): ReadinessResult {
   const probeBase = resolveProbeBase(installDir, siteUrl, explicitPort);
   const checks: Array<{ name: string; url: string }> = [
     { name: 'api (/api/health/ready)', url: `${probeBase}/api/health/ready` },
@@ -160,21 +236,26 @@ function waitForInstallReadiness(installDir: string, siteUrl: string, explicitPo
   ];
   const deadline = Date.now() + timeoutSec * 1000;
   let lastFailed: string[] = checks.map((c) => c.name);
+  let lastHealthy = 0;
+  let lastTotal = 0;
   while (Date.now() < deadline) {
-    lastFailed = [];
+    const svcHealth = checkComposeServiceHealth(installDir, projectName);
+    lastHealthy = svcHealth.healthy;
+    lastTotal = svcHealth.total;
+    lastFailed = [...svcHealth.failing];
     for (const c of checks) {
       if (!probeHttpOk(c.url)) lastFailed.push(c.name);
     }
-    if (lastFailed.length === 0) {
+    if (svcHealth.ok && lastFailed.length === 0) {
       const setupState = querySetupInstalledState(probeBase);
       if (setupState !== 'unknown') {
-        return { ready: true, failedChecks: [], setupState };
+        return { ready: true, healthy: svcHealth.healthy, total: svcHealth.total, failedChecks: [], setupState };
       }
       lastFailed.push('setup-state (/api/setup/v1/status)');
     }
     sleepMs(2000);
   }
-  return { ready: false, failedChecks: lastFailed, setupState: 'unknown' };
+  return { ready: false, healthy: lastHealthy, total: lastTotal, failedChecks: lastFailed, setupState: 'unknown' };
 }
 
 function isUnsafeInstallDir(targetDir: string): boolean {
@@ -296,13 +377,19 @@ function resolveComposeFile(installDir: string): string {
 function loadInstallEnv(installDir: string): NodeJS.ProcessEnv {
   const envPath = path.join(installDir, '.env');
   const fileEnv = fs.existsSync(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
-  return { ...fileEnv, ...process.env };
+  const merged = { ...fileEnv, ...process.env };
+  if (!merged.COMPOSE_PROJECT_NAME) {
+    merged.COMPOSE_PROJECT_NAME = resolveComposeProjectName(installDir);
+  }
+  return merged;
 }
 
 function runCompose(installDir: string, args: string[], inherit = true): number {
   const composeFile = resolveComposeFile(installDir);
-  const res = spawnSync('docker', ['compose', '-f', composeFile, ...args], {
+  const projectName = resolveComposeProjectName(installDir);
+  const res = spawnSync('docker', ['compose', '-p', projectName, '-f', composeFile, ...args], {
     cwd: installDir,
+    env: { ...loadInstallEnv(installDir), COMPOSE_PROJECT_NAME: projectName },
     stdio: inherit ? 'inherit' : 'pipe',
     encoding: 'utf8',
   });
@@ -472,11 +559,12 @@ export function runCli(argv: string[]): number {
     console.error(t(locale, 'installPortInvalid'));
     return EXIT_USAGE;
   }
+  const hasExplicitDir = typeof values.dir === 'string';
   const installDir = path.resolve(
-    typeof values.dir === 'string'
-      ? values.dir
+    hasExplicitDir
+      ? (values.dir as string)
       : command === 'install'
-        ? path.join(os.homedir(), 'vibress')
+        ? path.join(os.homedir(), 'vibress-instance')
         : process.cwd(),
   );
 
@@ -732,18 +820,27 @@ export function runCli(argv: string[]): number {
         const hasAnyOverride = Boolean(explicitRevision || explicitDigest);
         const hasPins = Boolean(requestedVersion || hasAnyOverride);
 
-        // Mode A: backward-compatible local installer when scripts/install.sh exists and no pins are given
-        if (!hasPins && !prepareOnly && isRegularNonSymlinkFile(localInstaller)) {
+        // Mode A: backward-compatible local installer ONLY when --dir was explicitly provided and scripts/install.sh exists
+        if (hasExplicitDir && !hasPins && !prepareOnly && isRegularNonSymlinkFile(localInstaller)) {
+          if (isUnsafeInstallDir(installDir) && !yes) {
+            console.error(t(locale, 'installUnsafeDirWarning'));
+            return EXIT_USAGE;
+          }
           return withLock(installDir, 'install', () => {
             const explicitSiteUrl = typeof values['site-url'] === 'string' ? values['site-url'] : undefined;
             if (explicitSiteUrl !== undefined && !isValidSiteUrl(explicitSiteUrl)) {
               console.error(t(locale, 'installInvalidSiteUrl'));
               return EXIT_USAGE;
             }
-            const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, explicitSiteUrl);
+            const projectName = resolveComposeProjectName(installDir);
+            const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, explicitSiteUrl, explicitPort);
             const args = [localInstaller, '--dir', installDir, '--site-url', effectiveSiteUrl];
             if (yes || nonInteractive) args.push('--non-interactive');
-            execFileSync('bash', args, { cwd: installDir, stdio: 'inherit' });
+            execFileSync('bash', args, {
+              cwd: installDir,
+              env: { ...process.env, COMPOSE_PROJECT_NAME: projectName },
+              stdio: 'inherit',
+            });
             return EXIT_OK;
           });
         }
@@ -964,6 +1061,7 @@ export function runCli(argv: string[]): number {
           process.off('SIGINT', onSigint);
           process.off('SIGTERM', onSigterm);
           return withLock(installDir, 'install', () => {
+            const projectName = resolveComposeProjectName(installDir);
             const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, siteUrl, selectedPort);
             const coreArgs = [
               bootstrapScript,
@@ -975,28 +1073,33 @@ export function runCli(argv: string[]): number {
             if (yes || nonInteractive) coreArgs.push('--non-interactive');
             const runResult = spawnSync('bash', coreArgs, {
               cwd: installDir,
-              env: { ...process.env, VIBRESS_PORT: selectedPort },
+              env: { ...process.env, VIBRESS_PORT: selectedPort, COMPOSE_PROJECT_NAME: projectName },
               stdio: 'inherit',
             });
             if (runResult.status !== 0) {
               return runResult.status ?? EXIT_ERROR;
             }
-            if (!hasExistingInstall && (explicitPort !== undefined || selectedPort !== DEFAULT_GATEWAY_PORT || process.env.VIBRESS_PORT)) {
-              persistPortInEnv(installDir, selectedPort);
-            }
+            persistEnvKeys(installDir, {
+              COMPOSE_PROJECT_NAME: projectName,
+              VIBRESS_PORT: selectedPort,
+            }, true);
 
             const hasCompose =
               fs.existsSync(path.join(installDir, 'compose.dist.yml')) ||
               fs.existsSync(path.join(installDir, 'compose.prod.yml'));
             let setupState: 'incomplete' | 'complete' | 'unknown' = 'unknown';
+            let healthyCount = 0;
+            let totalCount = 0;
             if (hasCompose) {
               if (!json) console.log(`${t(locale, 'installReadinessWaiting')}...`);
-              const readiness = waitForInstallReadiness(installDir, effectiveSiteUrl, selectedPort);
+              const readiness = waitForInstallReadiness(installDir, effectiveSiteUrl, projectName, selectedPort);
               if (!readiness.ready) {
                 console.error(`${t(locale, 'installReadinessTimeout')} (${readiness.failedChecks.join(', ')})`);
                 return EXIT_ERROR;
               }
               setupState = readiness.setupState;
+              healthyCount = readiness.healthy;
+              totalCount = readiness.total;
               if (!json) console.log(t(locale, 'installReadinessReady'));
             }
 
@@ -1008,6 +1111,7 @@ export function runCli(argv: string[]): number {
               t(locale, 'installComplete'),
               '',
               `${t(locale, 'installCoreVersionLabel')}: ${coreVersion}`,
+              ...(totalCount > 0 ? [`${t(locale, 'installServicesLabel')}: ${healthyCount}/${totalCount} healthy`] : []),
               `${t(locale, 'installDirLabel')}: ${installDir}`,
               '',
               `${t(locale, 'installWebsiteUrl')}:`,
@@ -1033,6 +1137,9 @@ export function runCli(argv: string[]): number {
                 version: coreVersion,
                 revision,
                 installDir,
+                projectName,
+                servicesHealthy: healthyCount,
+                servicesTotal: totalCount,
                 port: selectedPort,
                 siteUrl: baseUrl,
                 adminDashboardUrl,

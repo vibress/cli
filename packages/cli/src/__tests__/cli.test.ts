@@ -438,3 +438,48 @@ test('setup defaults to gateway port 7777, respects VIBRESS_PORT, and setup-toke
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('two distinct install dirs get isolated COMPOSE_PROJECT_NAME values and persist custom ports', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-iso-'));
+  const d1 = path.join(root, 'site-a');
+  const d2 = path.join(root, 'site-b');
+  const installerDir = path.join(root, 'installer');
+  const bootDir = path.join(root, 'boot');
+  const outParent = path.join(root, 'stage');
+  fs.mkdirSync(outParent, { mode: 0o700 });
+  fs.chmodSync(outParent, 0o700);
+  fs.mkdirSync(bootDir, { mode: 0o700 });
+  fs.chmodSync(bootDir, 0o700);
+  fs.mkdirSync(path.join(installerDir, 'bin'), { recursive: true });
+  fs.writeFileSync(
+    path.join(installerDir, 'bin', 'vibress-prepare-install'),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "${bootDir}"\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    path.join(bootDir, 'bootstrap-install.sh'),
+    '#!/usr/bin/env bash\nDIR=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "--dir" ]; then DIR="$2"; shift 2; else shift; fi; done\nmkdir -p "$DIR"\nprintf "SITE_URL=http://localhost:7777\\n" > "$DIR/.env"\nchmod 600 "$DIR/.env"\n',
+    { mode: 0o755 },
+  );
+  const rev = '1'.repeat(40);
+  const sha = '2'.repeat(64);
+  try {
+    assert.equal(
+      runCli(['install', '--dir', d1, '--port', '7792', '--version', '0.2.1', '--revision', rev, '--descriptor-sha256', sha, '--installer-dir', installerDir, '--output-parent', outParent, '--non-interactive', '-y', '--json']),
+      EXIT_OK,
+    );
+    assert.equal(
+      runCli(['install', '--dir', d2, '--port', '7793', '--version', '0.2.1', '--revision', rev, '--descriptor-sha256', sha, '--installer-dir', installerDir, '--output-parent', outParent, '--non-interactive', '-y', '--json']),
+      EXIT_OK,
+    );
+    const e1 = fs.readFileSync(path.join(d1, '.env'), 'utf8');
+    const e2 = fs.readFileSync(path.join(d2, '.env'), 'utf8');
+    const p1 = /^COMPOSE_PROJECT_NAME=(.+)$/m.exec(e1)?.[1];
+    const p2 = /^COMPOSE_PROJECT_NAME=(.+)$/m.exec(e2)?.[1];
+    assert.ok(p1 && p2 && p1 !== p2);
+    assert.ok(e1.includes('VIBRESS_PORT=7792'));
+    assert.ok(e2.includes('VIBRESS_PORT=7793'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
