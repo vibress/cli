@@ -68,6 +68,13 @@ export function runDoctor(installDir: string): DoctorReport {
     detail: process.version,
   });
 
+  const npmVer = tryExec('npm', ['--version']);
+  checks.push({
+    name: 'npm',
+    status: npmVer ? 'pass' : 'warn',
+    detail: npmVer ? `npm ${npmVer}` : 'npm not found',
+  });
+
   const dockerVer = tryExec('docker', ['--version']);
   checks.push({
     name: 'docker',

@@ -414,9 +414,12 @@ test('setup defaults to gateway port 7777, respects VIBRESS_PORT, and setup-toke
     assert.ok(env2.includes('SITE_URL=http://localhost:7777'));
     assert.equal(/^VIBRESS_SETUP_TOKEN=(.+)$/m.exec(env2)?.[1], origToken);
 
-    // setup-token refuses --json and non-TTY stdout
+    // setup-token refuses --json and non-TTY stdout; config get masks VIBRESS_SETUP_TOKEN
     assert.equal(runCli(['setup-token', '--dir', dir, '--json']), EXIT_USAGE);
     assert.equal(runCli(['setup-token', '--dir', dir]), EXIT_USAGE);
+    assert.equal(runCli(['config', 'get', 'VIBRESS_SETUP_TOKEN', '--dir', dir, '--json']), EXIT_OK);
+    // invalid --port rejected
+    assert.equal(runCli(['install', '--port', '99999', '--non-interactive']), EXIT_USAGE);
 
     // Fresh dir honors VIBRESS_PORT=9090
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-port-custom-'));

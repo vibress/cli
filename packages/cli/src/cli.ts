@@ -35,23 +35,69 @@ function readCliVersion(): string {
   return '0.2.2';
 }
 
-function resolveGatewayPort(installDir: string): string {
+function isValidPort(raw: string): boolean {
+  if (!/^\d+$/.test(raw)) return false;
+  const n = Number(raw);
+  return n >= 1 && n <= 65535;
+}
+
+function isPortAvailable(port: string): boolean {
+  const res = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `const net=require('node:net');const s=net.createServer();s.once('error',()=>process.exit(1));s.listen(${Number(port)},'0.0.0.0',()=>s.close(()=>process.exit(0)));`,
+    ],
+    { stdio: 'ignore' },
+  );
+  return res.status === 0;
+}
+
+function findNextAvailablePort(startPort: number): string | null {
+  for (let p = startPort + 1; p <= Math.min(startPort + 50, 65535); p += 1) {
+    if (isPortAvailable(String(p))) return String(p);
+  }
+  return null;
+}
+
+function resolveGatewayPort(installDir: string, explicitPort?: string): string {
+  if (explicitPort && isValidPort(explicitPort)) return explicitPort;
   const envPath = path.join(installDir, '.env');
   const fileEnv = fs.existsSync(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
   const raw = process.env.VIBRESS_PORT ?? fileEnv.VIBRESS_PORT ?? DEFAULT_GATEWAY_PORT;
-  const num = Number(raw);
-  if (/^\d+$/.test(raw) && num >= 1 && num <= 65535) return String(num);
-  return DEFAULT_GATEWAY_PORT;
+  return isValidPort(raw) ? raw : DEFAULT_GATEWAY_PORT;
 }
 
-function resolveEffectiveSiteUrl(installDir: string, explicitSiteUrl?: string): string {
+function resolveEffectiveSiteUrl(installDir: string, explicitSiteUrl?: string, explicitPort?: string): string {
   if (explicitSiteUrl !== undefined) return explicitSiteUrl;
   const envPath = path.join(installDir, '.env');
   if (fs.existsSync(envPath)) {
     const fileEnv = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
     if (fileEnv.SITE_URL && isValidSiteUrl(fileEnv.SITE_URL)) return fileEnv.SITE_URL;
   }
-  return `http://localhost:${resolveGatewayPort(installDir)}`;
+  return `http://localhost:${resolveGatewayPort(installDir, explicitPort)}`;
+}
+
+function resolveProbeBase(installDir: string, siteUrl: string, explicitPort?: string): string {
+  try {
+    const parsed = new URL(siteUrl);
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1') {
+      return siteUrl.replace(/\/+$/, '');
+    }
+  } catch {
+    // fall through
+  }
+  return `http://127.0.0.1:${resolveGatewayPort(installDir, explicitPort)}`;
+}
+
+function persistPortInEnv(installDir: string, port: string): void {
+  const envPath = path.join(installDir, '.env');
+  if (!isRegularNonSymlinkFile(envPath)) return;
+  const content = fs.readFileSync(envPath, 'utf8');
+  const lines = content.split(/\r?\n/).filter((l) => l.length > 0 && !l.startsWith('VIBRESS_PORT='));
+  lines.push(`VIBRESS_PORT=${port}`);
+  fs.writeFileSync(envPath, `${lines.join('\n')}\n`, { mode: 0o600 });
+  fs.chmodSync(envPath, 0o600);
 }
 
 function isInteractiveLocalTty(): boolean {
@@ -60,10 +106,26 @@ function isInteractiveLocalTty(): boolean {
 
 function readSetupToken(installDir: string): string | null {
   const envPath = path.join(installDir, '.env');
-  if (!fs.existsSync(envPath)) return null;
+  if (!isRegularNonSymlinkFile(envPath)) return null;
   const fileEnv = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
   const token = fileEnv.VIBRESS_SETUP_TOKEN?.trim();
   return token ? token : null;
+}
+
+function querySetupInstalledState(probeBase: string): 'incomplete' | 'complete' | 'unknown' {
+  const res = spawnSync('curl', ['-s', '--max-time', '5', `${probeBase}/api/setup/v1/status`], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (res.status !== 0) return 'unknown';
+  try {
+    const data = JSON.parse(res.stdout ?? '') as { installed?: unknown };
+    if (data.installed === false) return 'incomplete';
+    if (data.installed === true) return 'complete';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 function sleepMs(ms: number): void {
@@ -81,21 +143,44 @@ function probeHttpOk(url: string): boolean {
   return code === '200' || code === '302' || code === '307';
 }
 
-function waitForInstallReadiness(installDir: string, siteUrl: string, timeoutSec = 90): boolean {
-  let probeBase = siteUrl.replace(/\/+$/, '');
-  try {
-    const parsed = new URL(siteUrl);
-    if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== '::1') {
-      probeBase = `http://127.0.0.1:${resolveGatewayPort(installDir)}`;
-    }
-  } catch {
-    probeBase = `http://127.0.0.1:${resolveGatewayPort(installDir)}`;
-  }
+interface ReadinessResult {
+  ready: boolean;
+  failedChecks: string[];
+  setupState: 'incomplete' | 'complete' | 'unknown';
+}
+
+function waitForInstallReadiness(installDir: string, siteUrl: string, explicitPort?: string, timeoutSec = 90): ReadinessResult {
+  const probeBase = resolveProbeBase(installDir, siteUrl, explicitPort);
+  const checks: Array<{ name: string; url: string }> = [
+    { name: 'api (/api/health/ready)', url: `${probeBase}/api/health/ready` },
+    { name: 'web (/)', url: `${probeBase}/` },
+    { name: 'admin (/admin/)', url: `${probeBase}/admin/` },
+    { name: 'setup (/admin/setup)', url: `${probeBase}/admin/setup` },
+    { name: 'portal (/portal/)', url: `${probeBase}/portal/` },
+  ];
   const deadline = Date.now() + timeoutSec * 1000;
+  let lastFailed: string[] = checks.map((c) => c.name);
   while (Date.now() < deadline) {
-    if (probeHttpOk(`${probeBase}/`) && probeHttpOk(`${probeBase}/admin/`)) return true;
+    lastFailed = [];
+    for (const c of checks) {
+      if (!probeHttpOk(c.url)) lastFailed.push(c.name);
+    }
+    if (lastFailed.length === 0) {
+      const setupState = querySetupInstalledState(probeBase);
+      if (setupState !== 'unknown') {
+        return { ready: true, failedChecks: [], setupState };
+      }
+      lastFailed.push('setup-state (/api/setup/v1/status)');
+    }
     sleepMs(2000);
   }
+  return { ready: false, failedChecks: lastFailed, setupState: 'unknown' };
+}
+
+function isUnsafeInstallDir(targetDir: string): boolean {
+  const resolved = path.resolve(targetDir);
+  if (resolved === path.resolve(os.homedir())) return true;
+  if (fs.existsSync(path.join(resolved, '.git'))) return true;
   return false;
 }
 
@@ -345,6 +430,7 @@ export function runCli(argv: string[]): number {
       strict: true,
       options: {
         dir: { type: 'string' },
+        port: { type: 'string' },
         json: { type: 'boolean', default: false },
         yes: { type: 'boolean', short: 'y', default: false },
         'non-interactive': { type: 'boolean', default: false },
@@ -380,8 +466,19 @@ export function runCli(argv: string[]): number {
   const json = Boolean(values.json);
   const yes = Boolean(values.yes);
   const nonInteractive = Boolean(values['non-interactive']);
-  const installDir = path.resolve(typeof values.dir === 'string' ? values.dir : process.cwd());
   const command = positionals[0] ?? 'help';
+  const explicitPort = typeof values.port === 'string' ? values.port : undefined;
+  if (explicitPort !== undefined && !isValidPort(explicitPort)) {
+    console.error(t(locale, 'installPortInvalid'));
+    return EXIT_USAGE;
+  }
+  const installDir = path.resolve(
+    typeof values.dir === 'string'
+      ? values.dir
+      : command === 'install'
+        ? path.join(os.homedir(), 'vibress')
+        : process.cwd(),
+  );
 
   const emit = (payload: Record<string, unknown>, humanText: string) => {
     if (json) {
@@ -427,7 +524,7 @@ export function runCli(argv: string[]): number {
           const template = fs.existsSync(examplePath) ? parseEnvFile(fs.readFileSync(examplePath, 'utf8')) : {};
           const siteUrl = typeof values['site-url'] === 'string'
             ? values['site-url']
-            : existing.SITE_URL ?? resolveEffectiveSiteUrl(installDir);
+            : existing.SITE_URL ?? resolveEffectiveSiteUrl(installDir, undefined, explicitPort);
           if (!isValidSiteUrl(siteUrl)) {
             console.error(t(locale, 'installInvalidSiteUrl'));
             return EXIT_USAGE;
@@ -439,6 +536,7 @@ export function runCli(argv: string[]): number {
             SITE_URL: siteUrl,
             ADMIN_ORIGIN: existing.ADMIN_ORIGIN ?? siteUrl,
             PORTAL_ORIGIN: existing.PORTAL_ORIGIN ?? siteUrl,
+            ...(explicitPort !== undefined && !existing.VIBRESS_PORT ? { VIBRESS_PORT: explicitPort } : {}),
             POSTGRES_PASSWORD: existing.POSTGRES_PASSWORD || randomBytes(24).toString('hex'),
             POSTGRES_APP_PASSWORD: existing.POSTGRES_APP_PASSWORD || randomBytes(24).toString('hex'),
             POSTGRES_WORKER_PASSWORD: existing.POSTGRES_WORKER_PASSWORD || randomBytes(24).toString('hex'),
@@ -465,8 +563,18 @@ export function runCli(argv: string[]): number {
           return EXIT_USAGE;
         }
         const envPath = path.join(installDir, '.env');
-        if (!fs.existsSync(envPath)) {
+        if (!isRegularNonSymlinkFile(envPath)) {
           console.error(`${t(locale, 'setupTokenNotFound')} ${installDir}`);
+          return EXIT_PREFLIGHT;
+        }
+        const siteUrl = resolveEffectiveSiteUrl(installDir, undefined, explicitPort);
+        const setupState = querySetupInstalledState(resolveProbeBase(installDir, siteUrl, explicitPort));
+        if (setupState === 'complete') {
+          console.log(t(locale, 'installSetupAlreadyComplete'));
+          return EXIT_OK;
+        }
+        if (setupState !== 'incomplete') {
+          console.error(t(locale, 'installSetupStatusUnknown'));
           return EXIT_PREFLIGHT;
         }
         const token = readSetupToken(installDir);
@@ -740,8 +848,35 @@ export function runCli(argv: string[]): number {
         }
 
         if (!prepareOnly) {
+          if (isUnsafeInstallDir(installDir) && !yes) {
+            console.error(t(locale, 'installUnsafeDirWarning'));
+            return EXIT_USAGE;
+          }
           const deny = requireConfirmation(locale, yes || nonInteractive, nonInteractive, 'installConfirmPrompt', 'installConfirmRequired');
           if (deny !== null) return deny;
+        }
+
+        const hasExistingInstall =
+          fs.existsSync(path.join(installDir, 'compose.dist.yml')) ||
+          fs.existsSync(path.join(installDir, 'compose.prod.yml'));
+        let selectedPort = resolveGatewayPort(installDir, explicitPort);
+        if (!prepareOnly && !hasExistingInstall && !isPortAvailable(selectedPort)) {
+          const alt = findNextAvailablePort(Number(selectedPort));
+          if (isInteractiveLocalTty() && !nonInteractive && alt) {
+            process.stderr.write(`${t(locale, 'installPortBusy')}: ${selectedPort}. ${t(locale, 'installPortPrompt')} [${alt}]: `);
+            const buf = Buffer.alloc(32);
+            const bytes = fs.readSync(0, buf, 0, buf.length, null);
+            const input = buf.subarray(0, bytes).toString('utf8').trim();
+            const chosen = input || alt;
+            if (!isValidPort(chosen) || !isPortAvailable(chosen)) {
+              console.error(`${t(locale, 'installPortBusy')}: ${chosen}. ${t(locale, 'installPortBusyHint')}`);
+              return EXIT_PREFLIGHT;
+            }
+            selectedPort = chosen;
+          } else {
+            console.error(`${t(locale, 'installPortBusy')}: ${selectedPort}. ${t(locale, 'installPortBusyHint')}`);
+            return EXIT_PREFLIGHT;
+          }
         }
 
         let createdTempParent: string | null = null;
@@ -829,7 +964,7 @@ export function runCli(argv: string[]): number {
           process.off('SIGINT', onSigint);
           process.off('SIGTERM', onSigterm);
           return withLock(installDir, 'install', () => {
-            const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, siteUrl);
+            const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, siteUrl, selectedPort);
             const coreArgs = [
               bootstrapScript,
               '--dir', installDir,
@@ -840,38 +975,72 @@ export function runCli(argv: string[]): number {
             if (yes || nonInteractive) coreArgs.push('--non-interactive');
             const runResult = spawnSync('bash', coreArgs, {
               cwd: installDir,
+              env: { ...process.env, VIBRESS_PORT: selectedPort },
               stdio: 'inherit',
             });
             if (runResult.status !== 0) {
               return runResult.status ?? EXIT_ERROR;
             }
+            if (!hasExistingInstall && (explicitPort !== undefined || selectedPort !== DEFAULT_GATEWAY_PORT || process.env.VIBRESS_PORT)) {
+              persistPortInEnv(installDir, selectedPort);
+            }
 
             const hasCompose =
               fs.existsSync(path.join(installDir, 'compose.dist.yml')) ||
               fs.existsSync(path.join(installDir, 'compose.prod.yml'));
-            let ready = true;
+            let setupState: 'incomplete' | 'complete' | 'unknown' = 'unknown';
             if (hasCompose) {
               if (!json) console.log(`${t(locale, 'installReadinessWaiting')}...`);
-              ready = waitForInstallReadiness(installDir, effectiveSiteUrl);
-              if (!json) {
-                console.log(t(locale, ready ? 'installReadinessReady' : 'installReadinessTimeout'));
+              const readiness = waitForInstallReadiness(installDir, effectiveSiteUrl, selectedPort);
+              if (!readiness.ready) {
+                console.error(`${t(locale, 'installReadinessTimeout')} (${readiness.failedChecks.join(', ')})`);
+                return EXIT_ERROR;
               }
+              setupState = readiness.setupState;
+              if (!json) console.log(t(locale, 'installReadinessReady'));
             }
 
             const baseUrl = effectiveSiteUrl.replace(/\/+$/, '');
+            const adminDashboardUrl = `${baseUrl}/admin/`;
             const adminSetupUrl = `${baseUrl}/admin/setup`;
             const lines = [
-              `${t(locale, 'installComplete')}`,
-              `  ${t(locale, 'installDirLabel')}: ${installDir}`,
-              `  ${t(locale, 'installWebsiteUrl')}: ${baseUrl}`,
-              `  ${t(locale, 'installAdminSetupUrl')}: ${adminSetupUrl}`,
-              `  ${t(locale, 'installSetupKeyHint')} vibress setup-token --dir "${installDir}"`,
+              '',
+              t(locale, 'installComplete'),
+              '',
+              `${t(locale, 'installCoreVersionLabel')}: ${coreVersion}`,
+              `${t(locale, 'installDirLabel')}: ${installDir}`,
+              '',
+              `${t(locale, 'installWebsiteUrl')}:`,
+              baseUrl,
+              '',
+              `${t(locale, 'installAdminDashboardUrl')}:`,
+              adminDashboardUrl,
+              '',
+              `${t(locale, 'installAdminSetupUrl')}:`,
+              adminSetupUrl,
             ];
+            if (setupState === 'incomplete') {
+              lines.push('', t(locale, 'installNextStep'));
+              lines.push(`${t(locale, 'installSetupKeyHint')} vibress setup-token --dir "${installDir}"`);
+            } else if (setupState === 'complete') {
+              lines.push('', t(locale, 'installSetupAlreadyComplete'));
+            }
             emit(
-              { ok: true, ready, version: coreVersion, revision, installDir, siteUrl: baseUrl, adminSetupUrl },
+              {
+                ok: true,
+                ready: true,
+                setupState,
+                version: coreVersion,
+                revision,
+                installDir,
+                port: selectedPort,
+                siteUrl: baseUrl,
+                adminDashboardUrl,
+                adminSetupUrl,
+              },
               lines.join('\n'),
             );
-            if (!json && !nonInteractive && isInteractiveLocalTty()) {
+            if (setupState === 'incomplete' && !json && !nonInteractive && isInteractiveLocalTty()) {
               const token = readSetupToken(installDir);
               if (token) {
                 console.log('');
