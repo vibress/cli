@@ -22,6 +22,8 @@ const STABLE_SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const REVISION_RE = /^[0-9a-f]{40}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
+const DEFAULT_GATEWAY_PORT = '7777';
+
 function readCliVersion(): string {
   try {
     const raw = fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8');
@@ -30,7 +32,71 @@ function readCliVersion(): string {
   } catch {
     // fallback if package.json is absent in a minimal invocation
   }
-  return '0.2.1';
+  return '0.2.2';
+}
+
+function resolveGatewayPort(installDir: string): string {
+  const envPath = path.join(installDir, '.env');
+  const fileEnv = fs.existsSync(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
+  const raw = process.env.VIBRESS_PORT ?? fileEnv.VIBRESS_PORT ?? DEFAULT_GATEWAY_PORT;
+  const num = Number(raw);
+  if (/^\d+$/.test(raw) && num >= 1 && num <= 65535) return String(num);
+  return DEFAULT_GATEWAY_PORT;
+}
+
+function resolveEffectiveSiteUrl(installDir: string, explicitSiteUrl?: string): string {
+  if (explicitSiteUrl !== undefined) return explicitSiteUrl;
+  const envPath = path.join(installDir, '.env');
+  if (fs.existsSync(envPath)) {
+    const fileEnv = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
+    if (fileEnv.SITE_URL && isValidSiteUrl(fileEnv.SITE_URL)) return fileEnv.SITE_URL;
+  }
+  return `http://localhost:${resolveGatewayPort(installDir)}`;
+}
+
+function isInteractiveLocalTty(): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY && !process.env.CI);
+}
+
+function readSetupToken(installDir: string): string | null {
+  const envPath = path.join(installDir, '.env');
+  if (!fs.existsSync(envPath)) return null;
+  const fileEnv = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
+  const token = fileEnv.VIBRESS_SETUP_TOKEN?.trim();
+  return token ? token : null;
+}
+
+function sleepMs(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
+
+function probeHttpOk(url: string): boolean {
+  const res = spawnSync('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '3', url], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const code = (res.stdout ?? '').trim();
+  return code === '200' || code === '302' || code === '307';
+}
+
+function waitForInstallReadiness(installDir: string, siteUrl: string, timeoutSec = 90): boolean {
+  let probeBase = siteUrl.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(siteUrl);
+    if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== '::1') {
+      probeBase = `http://127.0.0.1:${resolveGatewayPort(installDir)}`;
+    }
+  } catch {
+    probeBase = `http://127.0.0.1:${resolveGatewayPort(installDir)}`;
+  }
+  const deadline = Date.now() + timeoutSec * 1000;
+  while (Date.now() < deadline) {
+    if (probeHttpOk(`${probeBase}/`) && probeHttpOk(`${probeBase}/admin/`)) return true;
+    sleepMs(2000);
+  }
+  return false;
 }
 
 interface ApprovedReleaseRecord {
@@ -359,7 +425,9 @@ export function runCli(argv: string[]): number {
           const examplePath = path.join(installDir, 'infrastructure', 'env.prod.example');
           const existing = fs.existsSync(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
           const template = fs.existsSync(examplePath) ? parseEnvFile(fs.readFileSync(examplePath, 'utf8')) : {};
-          const siteUrl = typeof values['site-url'] === 'string' ? values['site-url'] : existing.SITE_URL ?? 'http://localhost:8080';
+          const siteUrl = typeof values['site-url'] === 'string'
+            ? values['site-url']
+            : existing.SITE_URL ?? resolveEffectiveSiteUrl(installDir);
           if (!isValidSiteUrl(siteUrl)) {
             console.error(t(locale, 'installInvalidSiteUrl'));
             return EXIT_USAGE;
@@ -385,6 +453,30 @@ export function runCli(argv: string[]): number {
           emit({ ok: true, envPath, siteUrl }, `${t(locale, 'setupComplete')}: ${envPath}`);
           return EXIT_OK;
         });
+      }
+
+      case 'setup-token': {
+        if (json) {
+          console.error(t(locale, 'setupTokenNoJson'));
+          return EXIT_USAGE;
+        }
+        if (!isInteractiveLocalTty()) {
+          console.error(t(locale, 'setupTokenRequireTty'));
+          return EXIT_USAGE;
+        }
+        const envPath = path.join(installDir, '.env');
+        if (!fs.existsSync(envPath)) {
+          console.error(`${t(locale, 'setupTokenNotFound')} ${installDir}`);
+          return EXIT_PREFLIGHT;
+        }
+        const token = readSetupToken(installDir);
+        if (!token) {
+          console.error(`${t(locale, 'setupTokenMissing')} ${envPath}`);
+          return EXIT_PREFLIGHT;
+        }
+        console.log(t(locale, 'installSetupKeyHeader'));
+        console.log(token);
+        return EXIT_OK;
       }
 
       case 'config': {
@@ -535,15 +627,14 @@ export function runCli(argv: string[]): number {
         // Mode A: backward-compatible local installer when scripts/install.sh exists and no pins are given
         if (!hasPins && !prepareOnly && isRegularNonSymlinkFile(localInstaller)) {
           return withLock(installDir, 'install', () => {
-            const args = [localInstaller, '--dir', installDir];
-            if (yes || nonInteractive) args.push('--non-interactive');
-            if (typeof values['site-url'] === 'string') {
-              if (!isValidSiteUrl(values['site-url'])) {
-                console.error(t(locale, 'installInvalidSiteUrl'));
-                return EXIT_USAGE;
-              }
-              args.push('--site-url', values['site-url']);
+            const explicitSiteUrl = typeof values['site-url'] === 'string' ? values['site-url'] : undefined;
+            if (explicitSiteUrl !== undefined && !isValidSiteUrl(explicitSiteUrl)) {
+              console.error(t(locale, 'installInvalidSiteUrl'));
+              return EXIT_USAGE;
             }
+            const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, explicitSiteUrl);
+            const args = [localInstaller, '--dir', installDir, '--site-url', effectiveSiteUrl];
+            if (yes || nonInteractive) args.push('--non-interactive');
             execFileSync('bash', args, { cwd: installDir, stdio: 'inherit' });
             return EXIT_OK;
           });
@@ -738,14 +829,15 @@ export function runCli(argv: string[]): number {
           process.off('SIGINT', onSigint);
           process.off('SIGTERM', onSigterm);
           return withLock(installDir, 'install', () => {
+            const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, siteUrl);
             const coreArgs = [
               bootstrapScript,
               '--dir', installDir,
               '--bundle-dir', bootstrapDir,
               '--version', coreVersion,
+              '--site-url', effectiveSiteUrl,
             ];
             if (yes || nonInteractive) coreArgs.push('--non-interactive');
-            if (siteUrl !== undefined) coreArgs.push('--site-url', siteUrl);
             const runResult = spawnSync('bash', coreArgs, {
               cwd: installDir,
               stdio: 'inherit',
@@ -753,10 +845,40 @@ export function runCli(argv: string[]): number {
             if (runResult.status !== 0) {
               return runResult.status ?? EXIT_ERROR;
             }
+
+            const hasCompose =
+              fs.existsSync(path.join(installDir, 'compose.dist.yml')) ||
+              fs.existsSync(path.join(installDir, 'compose.prod.yml'));
+            let ready = true;
+            if (hasCompose) {
+              if (!json) console.log(`${t(locale, 'installReadinessWaiting')}...`);
+              ready = waitForInstallReadiness(installDir, effectiveSiteUrl);
+              if (!json) {
+                console.log(t(locale, ready ? 'installReadinessReady' : 'installReadinessTimeout'));
+              }
+            }
+
+            const baseUrl = effectiveSiteUrl.replace(/\/+$/, '');
+            const adminSetupUrl = `${baseUrl}/admin/setup`;
+            const lines = [
+              `${t(locale, 'installComplete')}`,
+              `  ${t(locale, 'installDirLabel')}: ${installDir}`,
+              `  ${t(locale, 'installWebsiteUrl')}: ${baseUrl}`,
+              `  ${t(locale, 'installAdminSetupUrl')}: ${adminSetupUrl}`,
+              `  ${t(locale, 'installSetupKeyHint')} vibress setup-token --dir "${installDir}"`,
+            ];
             emit(
-              { ok: true, version: coreVersion, revision, installDir },
-              `${t(locale, 'installComplete')}: ${installDir}`,
+              { ok: true, ready, version: coreVersion, revision, installDir, siteUrl: baseUrl, adminSetupUrl },
+              lines.join('\n'),
             );
+            if (!json && !nonInteractive && isInteractiveLocalTty()) {
+              const token = readSetupToken(installDir);
+              if (token) {
+                console.log('');
+                console.log(t(locale, 'installSetupKeyHeader'));
+                console.log(token);
+              }
+            }
             return EXIT_OK;
           }, cleanupTemp);
         } finally {

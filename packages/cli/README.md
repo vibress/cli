@@ -4,7 +4,7 @@ Official operator CLI for installing and managing self-hosted [Vibress](https://
 
 أداة سطر الأوامر الرسمية لتثبيت وإدارة نشرات [Vibress](https://github.com/vibress/vibress) المستضافة ذاتيًا.
 
-> **Status:** `@vibress/cli@0.2.0` is published on npmjs.com (`next` / `latest`). Version `0.2.1` adds official macOS (AMD64/ARM64 with Docker Desktop) support, `-y` confirmation alias, strict unknown-argument rejection, and enhanced `vibress doctor` checks. `PRODUCTION_NO_GO` and `RISK_ACCEPTANCE_NONE` remain in force.
+> **Status:** `@vibress/cli@0.2.2` fixes first-install URL/origin defaults (`http://localhost:7777` matching the gateway port instead of `8080`), waits for application readiness, prints website & admin setup URLs, and adds `vibress setup-token` for secure interactive local retrieval of `VIBRESS_SETUP_TOKEN`. `PRODUCTION_NO_GO` and `RISK_ACCEPTANCE_NONE` remain in force.
 
 ## Requirements
 
@@ -52,7 +52,8 @@ When `--dir` already contains a local `scripts/install.sh` and no pins are passe
 
 - `version` (or `--version` / `-v`) — show `@vibress/cli` version (independent of Core version), Node.js version, OS, and architecture
 - `doctor` — verify host prerequisites, Docker, Compose, memory, disk (including ancestor path on fresh hosts), and config
-- `setup` — create missing `--dir` and generate `0600` `.env` secrets
+- `setup` — create missing `--dir` and generate `0600` `.env` secrets (defaults to `http://localhost:${VIBRESS_PORT:-7777}`)
+- `setup-token` — display existing `VIBRESS_SETUP_TOKEN` in an interactive local terminal only (refuses `--json`, non-TTY, and CI)
 - `start` / `stop` / `restart` / `status` / `logs` — manage Docker Compose services
 - `backup` / `restore` / `rollback` / `update` — backup, restore, rollback (DB archives only + manifest/content verification), and pre-backup updates
 - `config get|set|validate` — inspect (with secret redaction), update, or validate `.env`
