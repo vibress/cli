@@ -160,7 +160,7 @@ test('compiled CLI entrypoint emits version JSON on ordinary, spaced, #, %, and 
         encoding: 'utf8',
       });
       const parsed = JSON.parse(stdout);
-      assert.equal(parsed.version, '0.2.1');
+      assert.equal(parsed.version, '0.2.2');
       assert.ok(typeof parsed.node === 'string' && parsed.node.startsWith('v'));
       assert.equal(parsed.platform, process.platform);
       assert.equal(parsed.arch, process.arch);
@@ -390,6 +390,48 @@ test('-y acts as alias for --yes and unknown flags are rejected with EXIT_USAGE'
     assert.equal(runCli(['version', '--unknown-flag']), EXIT_USAGE);
     assert.equal(runCli(['doctor', '--bogus=1']), EXIT_USAGE);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('setup defaults to gateway port 7777, respects VIBRESS_PORT, and setup-token refuses non-TTY/--json', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-port-'));
+  const prevPort = process.env.VIBRESS_PORT;
+  try {
+    delete process.env.VIBRESS_PORT;
+    assert.equal(runCli(['setup', '--dir', dir, '--json']), EXIT_OK);
+    const env1 = fs.readFileSync(path.join(dir, '.env'), 'utf8');
+    assert.ok(env1.includes('SITE_URL=http://localhost:7777'));
+    assert.ok(env1.includes('ADMIN_ORIGIN=http://localhost:7777'));
+    assert.ok(env1.includes('PORTAL_ORIGIN=http://localhost:7777'));
+
+    // Re-running setup must preserve existing SITE_URL and VIBRESS_SETUP_TOKEN
+    const origToken = /^VIBRESS_SETUP_TOKEN=(.+)$/m.exec(env1)?.[1];
+    assert.ok(origToken);
+    process.env.VIBRESS_PORT = '9090';
+    assert.equal(runCli(['setup', '--dir', dir, '--json']), EXIT_OK);
+    const env2 = fs.readFileSync(path.join(dir, '.env'), 'utf8');
+    assert.ok(env2.includes('SITE_URL=http://localhost:7777'));
+    assert.equal(/^VIBRESS_SETUP_TOKEN=(.+)$/m.exec(env2)?.[1], origToken);
+
+    // setup-token refuses --json and non-TTY stdout
+    assert.equal(runCli(['setup-token', '--dir', dir, '--json']), EXIT_USAGE);
+    assert.equal(runCli(['setup-token', '--dir', dir]), EXIT_USAGE);
+
+    // Fresh dir honors VIBRESS_PORT=9090
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-port-custom-'));
+    try {
+      assert.equal(runCli(['setup', '--dir', dir2, '--json']), EXIT_OK);
+      const env3 = fs.readFileSync(path.join(dir2, '.env'), 'utf8');
+      assert.ok(env3.includes('SITE_URL=http://localhost:9090'));
+      assert.ok(env3.includes('ADMIN_ORIGIN=http://localhost:9090'));
+      assert.ok(env3.includes('PORTAL_ORIGIN=http://localhost:9090'));
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevPort === undefined) delete process.env.VIBRESS_PORT;
+    else process.env.VIBRESS_PORT = prevPort;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
