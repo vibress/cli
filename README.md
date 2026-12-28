@@ -8,6 +8,35 @@ Own distribution UX and compatibility information; Core packages/cli remains the
 
 Read the [CLI distribution contract](docs/DISTRIBUTION.md).
 
+## Quick Start (English)
+
+Install and run the official `@vibress/cli`:
+
+```sh
+npm install -g @vibress/cli
+vibress install
+```
+
+- Default installation directory: **`~/vibress-instance`** (never overwrites `$HOME` or existing git repos).
+- Default local URL: **`http://localhost:7777`** (Admin setup: **`http://localhost:7777/admin/setup`**).
+- Multiple isolated installations are supported automatically via unique persisted `COMPOSE_PROJECT_NAME` values in each instance's `.env` (`--dir <path> --port <port>`).
+- Retrieve the setup key later in an interactive local terminal only: `vibress setup-token --dir ~/vibress-instance`.
+- Manage services: `vibress doctor`, `vibress status`, `vibress start`, `vibress stop`, `vibress restart`, `vibress logs`, `vibress backup`, `vibress uninstall` (preserves volumes by default).
+
+> **Note:** Local evaluation is distinct from production deployment. `PRODUCTION_NO_GO`, `RISK_ACCEPTANCE_NONE`, and all existing holds remain in force.
+
+## بالعربية — البدء السريع
+
+```sh
+npm install -g @vibress/cli
+vibress install --lang ar
+```
+
+- مجلد التثبيت الافتراضي: **`~/vibress-instance`**.
+- الرابط المحلي الافتراضي: **`http://localhost:7777`** (إعداد لوحة التحكم: **`http://localhost:7777/admin/setup`**).
+- يدعم عدة تثبيتات معزولة تلقائيًا عبر `COMPOSE_PROJECT_NAME` فريد في ملف `.env` لكل تثبيت.
+- لعرض مفتاح الإعداد لاحقًا في طرفية محلية تفاعلية فقط: `vibress setup-token --dir ~/vibress-instance`.
+
 ## Ecosystem
 
 - [Core](https://github.com/vibress/vibress) — authoritative implementation and release assets.

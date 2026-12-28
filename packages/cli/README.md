@@ -12,6 +12,11 @@ Official operator CLI for installing and managing self-hosted [Vibress](https://
 - **Linux or macOS** (`amd64` / `arm64`) — uses **Docker Engine >= 24** on Linux or **Docker Desktop** on macOS, with **Docker Compose v2+**
 - For fresh-host verified installation via `vibress install`: `bash`, `curl`, `cosign` (`v2.x` or `v3.x`), `jq`, `python3` (`>= 3.11`), and `sha256sum` or `shasum` (on macOS: `brew install cosign jq`) — canonical `vibress/installer` helpers are bundled and SHA-256 verified automatically
 
+- **Default installation directory:** `~/vibress-instance` (never installs into `$HOME` or an existing git repository without explicit confirmation).
+- **Default local URL:** `http://localhost:7777` (Admin setup: `http://localhost:7777/admin/setup`).
+- **Multi-instance isolation:** Each installation persists a unique `COMPOSE_PROJECT_NAME` and custom `VIBRESS_PORT` in `.env` (`0600`), keeping Postgres, Redis, content volumes, networks, and containers isolated.
+- **Setup key security:** Displayed after fresh install **only** in an interactive local terminal when `/api/setup/v1/status` confirms setup is incomplete. Retrieve later with `vibress setup-token --dir ~/vibress-instance` (refuses `--json`, non-TTY, and CI).
+
 ## Installation & Usage
 
 ```sh
@@ -31,14 +36,14 @@ npx @vibress/cli@next version --json
 `@vibress/cli` bundles verified `vibress/installer` helpers (pinned in `installer/VENDORED_FROM.json` and SHA-256 checked before execution) and approved early-development `0.x` Core release records (`releases.json`). Legacy `1.x` candidates and unpinned `latest` selection are rejected.
 
 ```sh
-# Install the default approved Core release (interactive confirmation on TTY)
+# Install the default approved Core release into ~/vibress-instance (interactive confirmation on TTY)
 vibress install
 
 # Install an explicit approved Core version in Arabic
 vibress install --version 0.2.1 --lang ar
 
-# Non-interactive explicit directory & site URL
-vibress install --dir /opt/vibress --version 0.2.1 --site-url https://cms.example.org --non-interactive
+# Non-interactive explicit directory, custom port & site URL (persists unique COMPOSE_PROJECT_NAME)
+vibress install --dir /opt/vibress --port 7791 --site-url https://cms.example.org --non-interactive --yes
 
 # Prepare & verify only (no installer execution)
 vibress install --dir /opt/vibress --version 0.2.1 --output-parent "$HOME/vibress-staging" --prepare-only
@@ -53,7 +58,7 @@ When `--dir` already contains a local `scripts/install.sh` and no pins are passe
 - `version` (or `--version` / `-v`) — show `@vibress/cli` version (independent of Core version), Node.js version, OS, and architecture
 - `doctor` — verify host prerequisites, Docker, Compose, memory, disk (including ancestor path on fresh hosts), and config
 - `setup` — create missing `--dir` and generate `0600` `.env` secrets (defaults to `http://localhost:${VIBRESS_PORT:-7777}`)
-- `setup-token` — display existing `VIBRESS_SETUP_TOKEN` in an interactive local terminal only (refuses `--json`, non-TTY, and CI)
+- `setup-token` — display existing `VIBRESS_SETUP_TOKEN` in an interactive local terminal only when setup is incomplete (refuses `--json`, non-TTY, and CI)
 - `start` / `stop` / `restart` / `status` / `logs` — manage Docker Compose services
 - `backup` / `restore` / `rollback` / `update` — backup, restore, rollback (DB archives only + manifest/content verification), and pre-backup updates
 - `config get|set|validate` — inspect (with secret redaction), update, or validate `.env`
