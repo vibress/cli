@@ -113,7 +113,7 @@ function readSetupToken(installDir: string): string | null {
 }
 
 function querySetupInstalledState(probeBase: string): 'incomplete' | 'complete' | 'unknown' {
-  const res = spawnSync('curl', ['-s', '--max-time', '5', `${probeBase}/api/setup/status`], {
+  const res = spawnSync('curl', ['-s', '--max-time', '5', `${probeBase}/api/setup/v1/status`], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   });
@@ -170,7 +170,7 @@ function waitForInstallReadiness(installDir: string, siteUrl: string, explicitPo
       if (setupState !== 'unknown') {
         return { ready: true, failedChecks: [], setupState };
       }
-      lastFailed.push('setup-state (/api/setup/status)');
+      lastFailed.push('setup-state (/api/setup/v1/status)');
     }
     sleepMs(2000);
   }
