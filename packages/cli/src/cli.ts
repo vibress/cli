@@ -90,16 +90,47 @@ function resolveProbeBase(installDir: string, siteUrl: string, explicitPort?: st
   return `http://127.0.0.1:${resolveGatewayPort(installDir, explicitPort)}`;
 }
 
-function resolveComposeProjectName(installDir: string): string {
-  if (process.env.COMPOSE_PROJECT_NAME && /^[a-z0-9][a-z0-9_-]*$/i.test(process.env.COMPOSE_PROJECT_NAME)) {
-    return process.env.COMPOSE_PROJECT_NAME;
-  }
+const REQUIRED_SERVICES = ['api', 'worker', 'web', 'admin', 'portal', 'gateway', 'postgres', 'redis'] as const;
+const LEGACY_PROJECT_NAME = 'vibress-prod';
+
+function hasInstallFiles(dirPath: string): boolean {
+  return (
+    fs.existsSync(path.join(dirPath, 'compose.dist.yml')) ||
+    fs.existsSync(path.join(dirPath, 'compose.prod.yml'))
+  );
+}
+
+export function resolveComposeProjectName(installDir: string): string {
   const envPath = path.join(installDir, '.env');
-  if (isRegularNonSymlinkFile(envPath)) {
-    const fileEnv = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
-    if (fileEnv.COMPOSE_PROJECT_NAME && /^[a-z0-9][a-z0-9_-]*$/i.test(fileEnv.COMPOSE_PROJECT_NAME)) {
-      return fileEnv.COMPOSE_PROJECT_NAME;
+  const fileEnv = isRegularNonSymlinkFile(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
+  const persisted = fileEnv.COMPOSE_PROJECT_NAME?.trim();
+  const inherited = process.env.COMPOSE_PROJECT_NAME?.trim();
+
+  if (persisted) {
+    if (!/^[a-z0-9][a-z0-9_-]*$/i.test(persisted)) {
+      throw new Error(`Invalid COMPOSE_PROJECT_NAME in ${envPath}: ${persisted}`);
     }
+    if (inherited && inherited !== persisted) {
+      throw new Error(
+        `COMPOSE_PROJECT_NAME conflict: environment specifies "${inherited}" but ${envPath} pins "${persisted}". Unset COMPOSE_PROJECT_NAME or pass the matching --dir.`,
+      );
+    }
+    return persisted;
+  }
+
+  // Legacy existing installations without COMPOSE_PROJECT_NAME keep vibress-prod
+  // rather than silently creating a replacement hash-named stack and new volumes.
+  if (hasInstallFiles(installDir) || isRegularNonSymlinkFile(envPath)) {
+    if (inherited && inherited !== LEGACY_PROJECT_NAME) {
+      throw new Error(
+        `COMPOSE_PROJECT_NAME conflict: environment specifies "${inherited}" for legacy installation at ${installDir} (expected "${LEGACY_PROJECT_NAME}").`,
+      );
+    }
+    return LEGACY_PROJECT_NAME;
+  }
+
+  if (inherited && /^[a-z0-9][a-z0-9_-]*$/i.test(inherited)) {
+    return inherited;
   }
   const resolved = path.resolve(installDir);
   const base = path.basename(resolved).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'site';
@@ -169,52 +200,68 @@ function probeHttpOk(url: string): boolean {
   return code === '200' || code === '302' || code === '307';
 }
 
+export function evaluateComposeServiceEntries(raw: string): { ok: boolean; healthy: number; total: number; failing: string[] } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, healthy: 0, total: REQUIRED_SERVICES.length, failing: ['no services'] };
+  const entries: Array<{ Service?: string; State?: string; Health?: string; ExitCode?: number }> = [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const arr = JSON.parse(trimmed) as unknown;
+      if (!Array.isArray(arr)) return { ok: false, healthy: 0, total: REQUIRED_SERVICES.length, failing: ['invalid compose ps json'] };
+      entries.push(...(arr as typeof entries));
+    } catch {
+      return { ok: false, healthy: 0, total: REQUIRED_SERVICES.length, failing: ['invalid compose ps json'] };
+    }
+  } else {
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line) as unknown;
+        if (!obj || typeof obj !== 'object') {
+          return { ok: false, healthy: 0, total: REQUIRED_SERVICES.length, failing: ['malformed compose ps json'] };
+        }
+        entries.push(obj as (typeof entries)[number]);
+      } catch {
+        return { ok: false, healthy: 0, total: REQUIRED_SERVICES.length, failing: ['malformed compose ps json'] };
+      }
+    }
+  }
+  const failing: string[] = [];
+  const seen = new Set<string>();
+  let healthy = 0;
+  for (const e of entries) {
+    const svc = e.Service ?? 'unknown';
+    if (svc === 'migrate') {
+      if (e.State !== 'exited' || e.ExitCode !== 0) {
+        failing.push(`migrate(${e.State ?? 'unknown'}/exit=${String(e.ExitCode)})`);
+      }
+      continue;
+    }
+    if ((REQUIRED_SERVICES as readonly string[]).includes(svc)) {
+      seen.add(svc);
+      if (e.State === 'running' && (e.Health === 'healthy' || !e.Health)) {
+        healthy += 1;
+      } else {
+        failing.push(`${svc}(${e.State ?? 'unknown'}${e.Health ? `/${e.Health}` : ''})`);
+      }
+    }
+  }
+  for (const req of REQUIRED_SERVICES) {
+    if (!seen.has(req)) failing.push(`${req}(missing)`);
+  }
+  return { ok: failing.length === 0 && healthy === REQUIRED_SERVICES.length, healthy, total: REQUIRED_SERVICES.length, failing };
+}
+
 function checkComposeServiceHealth(installDir: string, projectName: string): { ok: boolean; healthy: number; total: number; failing: string[] } {
   const composeFile = resolveComposeFile(installDir);
-  const res = spawnSync('docker', ['compose', '-p', projectName, '-f', composeFile, 'ps', '--format', 'json'], {
+  const res = spawnSync('docker', ['compose', '-p', projectName, '-f', composeFile, 'ps', '--all', '--format', 'json'], {
     cwd: installDir,
     env: { ...loadInstallEnv(installDir), COMPOSE_PROJECT_NAME: projectName },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   });
-  if (res.status !== 0) return { ok: false, healthy: 0, total: 0, failing: ['docker compose ps'] };
-  const raw = (res.stdout ?? '').trim();
-  if (!raw) return { ok: false, healthy: 0, total: 0, failing: ['no services'] };
-  const entries: Array<{ Service?: string; State?: string; Health?: string; ExitCode?: number }> = [];
-  if (raw.startsWith('[')) {
-    try {
-      const arr = JSON.parse(raw) as unknown;
-      if (Array.isArray(arr)) entries.push(...(arr as typeof entries));
-    } catch {
-      return { ok: false, healthy: 0, total: 0, failing: ['invalid compose ps json'] };
-    }
-  } else {
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        entries.push(JSON.parse(line) as (typeof entries)[number]);
-      } catch {
-        // skip malformed line
-      }
-    }
-  }
-  const failing: string[] = [];
-  let healthy = 0;
-  let total = 0;
-  for (const e of entries) {
-    const svc = e.Service ?? 'unknown';
-    if (svc === 'migrate') {
-      if (e.State === 'exited' && e.ExitCode !== 0) failing.push(`migrate(exit ${String(e.ExitCode)})`);
-      continue;
-    }
-    total += 1;
-    if (e.State === 'running' && (e.Health === 'healthy' || !e.Health)) {
-      healthy += 1;
-    } else {
-      failing.push(`${svc}(${e.State ?? 'unknown'}${e.Health ? `/${e.Health}` : ''})`);
-    }
-  }
-  return { ok: total > 0 && failing.length === 0, healthy, total, failing };
+  if (res.status !== 0) return { ok: false, healthy: 0, total: REQUIRED_SERVICES.length, failing: ['docker compose ps'] };
+  return evaluateComposeServiceEntries(res.stdout ?? '');
 }
 
 interface ReadinessResult {
@@ -560,13 +607,28 @@ export function runCli(argv: string[]): number {
     return EXIT_USAGE;
   }
   const hasExplicitDir = typeof values.dir === 'string';
-  const installDir = path.resolve(
-    hasExplicitDir
-      ? (values.dir as string)
-      : command === 'install'
-        ? path.join(os.homedir(), 'vibress-instance')
-        : process.cwd(),
-  );
+  const defaultInstanceDir = path.join(os.homedir(), 'vibress-instance');
+  const lifecycleCommands = new Set([
+    'status', 'logs', 'start', 'stop', 'restart', 'backup', 'restore',
+    'rollback', 'update', 'config', 'setup-token', 'uninstall',
+  ]);
+  let resolvedDir: string;
+  if (hasExplicitDir) {
+    resolvedDir = values.dir as string;
+  } else if (command === 'install') {
+    resolvedDir = defaultInstanceDir;
+  } else if (lifecycleCommands.has(command) || command === 'doctor') {
+    if (hasInstallFiles(process.cwd()) || isRegularNonSymlinkFile(path.join(process.cwd(), '.env'))) {
+      resolvedDir = process.cwd();
+    } else if (hasInstallFiles(defaultInstanceDir) || isRegularNonSymlinkFile(path.join(defaultInstanceDir, '.env'))) {
+      resolvedDir = defaultInstanceDir;
+    } else {
+      resolvedDir = process.cwd();
+    }
+  } else {
+    resolvedDir = process.cwd();
+  }
+  const installDir = path.resolve(resolvedDir);
 
   const emit = (payload: Record<string, unknown>, humanText: string) => {
     if (json) {

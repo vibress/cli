@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'vitest';
-import { EXIT_LOCK, EXIT_OK, EXIT_PREFLIGHT, EXIT_USAGE, runCli } from '../cli.js';
+import { EXIT_LOCK, EXIT_OK, EXIT_PREFLIGHT, EXIT_USAGE, evaluateComposeServiceEntries, resolveComposeProjectName, runCli } from '../cli.js';
 import { acquireOperationLock } from '../lock.js';
 
 test('version command succeeds', () => {
@@ -482,4 +482,54 @@ test('two distinct install dirs get isolated COMPOSE_PROJECT_NAME values and per
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('legacy installation preserves vibress-prod and rejects conflicting COMPOSE_PROJECT_NAME', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-legacy-'));
+  const prevProj = process.env.COMPOSE_PROJECT_NAME;
+  try {
+    delete process.env.COMPOSE_PROJECT_NAME;
+    fs.writeFileSync(path.join(root, 'compose.dist.yml'), 'services: {}\n');
+    fs.writeFileSync(path.join(root, '.env'), 'SITE_URL=http://localhost:7777\n', { mode: 0o600 });
+    assert.equal(resolveComposeProjectName(root), 'vibress-prod');
+    process.env.COMPOSE_PROJECT_NAME = 'wrong-other-project';
+    assert.throws(() => resolveComposeProjectName(root), /COMPOSE_PROJECT_NAME conflict/);
+    fs.writeFileSync(path.join(root, '.env'), 'COMPOSE_PROJECT_NAME=custom-proj-1\nSITE_URL=http://localhost:7777\n', { mode: 0o600 });
+    process.env.COMPOSE_PROJECT_NAME = 'wrong-other-project';
+    assert.throws(() => resolveComposeProjectName(root), /COMPOSE_PROJECT_NAME conflict/);
+    process.env.COMPOSE_PROJECT_NAME = 'custom-proj-1';
+    assert.equal(resolveComposeProjectName(root), 'custom-proj-1');
+  } finally {
+    if (prevProj === undefined) delete process.env.COMPOSE_PROJECT_NAME;
+    else process.env.COMPOSE_PROJECT_NAME = prevProj;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('strict readiness check requires all 8 services, migrate exit 0, and rejects malformed JSON', () => {
+  const services = ['api', 'worker', 'web', 'admin', 'portal', 'gateway', 'postgres', 'redis'];
+  const allOk = [
+    ...services.map((s) => JSON.stringify({ Service: s, State: 'running', Health: 'healthy', ExitCode: 0 })),
+    JSON.stringify({ Service: 'migrate', State: 'exited', ExitCode: 0 }),
+  ].join('\n');
+  const rOk = evaluateComposeServiceEntries(allOk);
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.healthy, 8);
+  assert.equal(rOk.total, 8);
+
+  // Missing worker
+  const missingWorker = services.filter((s) => s !== 'worker').map((s) => JSON.stringify({ Service: s, State: 'running', Health: 'healthy' })).join('\n');
+  const rMiss = evaluateComposeServiceEntries(missingWorker);
+  assert.equal(rMiss.ok, false);
+  assert.ok(rMiss.failing.includes('worker(missing)'));
+
+  // Failed migrate
+  const badMigrate = [
+    ...services.map((s) => JSON.stringify({ Service: s, State: 'running', Health: 'healthy' })),
+    JSON.stringify({ Service: 'migrate', State: 'exited', ExitCode: 1 }),
+  ].join('\n');
+  assert.equal(evaluateComposeServiceEntries(badMigrate).ok, false);
+
+  // Malformed JSON
+  assert.equal(evaluateComposeServiceEntries('{"Service":"api"}\nNOT_JSON').ok, false);
 });
