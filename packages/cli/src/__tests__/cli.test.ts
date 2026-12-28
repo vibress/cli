@@ -160,7 +160,7 @@ test('compiled CLI entrypoint emits version JSON on ordinary, spaced, #, %, and 
         encoding: 'utf8',
       });
       const parsed = JSON.parse(stdout);
-      assert.equal(parsed.version, '0.2.2');
+      assert.equal(parsed.version, '0.2.3');
       assert.ok(typeof parsed.node === 'string' && parsed.node.startsWith('v'));
       assert.equal(parsed.platform, process.platform);
       assert.equal(parsed.arch, process.arch);
@@ -532,4 +532,193 @@ test('strict readiness check requires all 8 services, migrate exit 0, and reject
 
   // Malformed JSON
   assert.equal(evaluateComposeServiceEntries('{"Service":"api"}\nNOT_JSON').ok, false);
+});
+
+test('Mode A install runs shared finalization, verifies 8 services + setup status, distinguishes --yes from --non-interactive, and preserves token', () => {
+  const cliPkgDir = path.resolve(import.meta.dirname, '../..');
+  const cliEntry = path.join(cliPkgDir, 'dist', 'cli.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vibress-cli-modea-'));
+  const fakeHome = path.join(root, 'home');
+  const installDir = path.join(fakeHome, 'vibress-instance');
+  const fakeBin = path.join(root, 'bin');
+  const token = 'test-existing-setup-token-do-not-regenerate-9f8e7d6c';
+  const services = ['api', 'worker', 'web', 'admin', 'portal', 'gateway', 'postgres', 'redis'];
+  try {
+    fs.mkdirSync(path.join(installDir, 'scripts'), { recursive: true });
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.writeFileSync(path.join(installDir, 'compose.dist.yml'), 'services: {}\n');
+    fs.writeFileSync(
+      path.join(installDir, '.env'),
+      [
+        'VIBRESS_VERSION=0.2.1',
+        'VIBRESS_PORT=7777',
+        'SITE_URL=http://localhost:7777',
+        `VIBRESS_SETUP_TOKEN=${token}`,
+        '',
+      ].join('\n'),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(installDir, 'scripts', 'install.sh'),
+      '#!/usr/bin/env bash\nexit 0\n',
+      { mode: 0o755 },
+    );
+    // Mock docker compose ps --all --format json
+    fs.writeFileSync(
+      path.join(fakeBin, 'docker'),
+      `#!/usr/bin/env bash
+if [ "\${MOCK_DOCKER_MODE:-ok}" = "missing-worker" ]; then
+  ${services.filter((s) => s !== 'worker').map((s) => `printf '{"Service":"${s}","State":"running","Health":"healthy","ExitCode":0}\\n'`).join('\n  ')}
+else
+  ${services.map((s) => `printf '{"Service":"${s}","State":"running","Health":"healthy","ExitCode":0}\\n'`).join('\n  ')}
+  printf '{"Service":"migrate","State":"exited","ExitCode":0}\\n'
+fi
+`,
+      { mode: 0o755 },
+    );
+    // Mock curl for readiness probes and /api/setup/v1/status
+    fs.writeFileSync(
+      path.join(fakeBin, 'curl'),
+      `#!/usr/bin/env bash
+URL=""
+IS_CODE=0
+for arg in "$@"; do
+  if [ "$arg" = "%{http_code}" ]; then IS_CODE=1; fi
+  URL="$arg"
+done
+if [[ "$URL" == *"/api/setup/v1/status" ]]; then
+  printf '{"installed":%s}' "\${MOCK_INSTALLED:-false}"
+  exit 0
+fi
+if [ "$IS_CODE" -eq 1 ]; then
+  printf '200'
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const baseEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+      CI: '',
+    };
+
+    // 1) Exact command in non-TTY: runs readiness & summary, NEVER reveals token
+    const nonTtyOut = execFileSync(
+      process.execPath,
+      [cliEntry, 'install', '--yes', '--dir', installDir],
+      { env: baseEnv, encoding: 'utf8' },
+    );
+    assert.ok(nonTtyOut.includes('8/8 healthy'));
+    assert.ok(nonTtyOut.includes('http://localhost:7777'));
+    assert.ok(nonTtyOut.includes('http://localhost:7777/admin/setup'));
+    assert.ok(!nonTtyOut.includes(token));
+    assert.ok(fs.readFileSync(path.join(installDir, '.env'), 'utf8').includes(`VIBRESS_SETUP_TOKEN=${token}`));
+
+    // 2) JSON mode: never reveals token, includes structured readiness fields
+    const jsonOut = execFileSync(
+      process.execPath,
+      [cliEntry, 'install', '--yes', '--json', '--dir', installDir],
+      { env: baseEnv, encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(jsonOut) as Record<string, unknown>;
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.ready, true);
+    assert.equal(parsed.setupState, 'incomplete');
+    assert.equal(parsed.servicesHealthy, 8);
+    assert.equal(parsed.servicesTotal, 8);
+    assert.equal(parsed.adminSetupUrl, 'http://localhost:7777/admin/setup');
+    assert.ok(!jsonOut.includes(token));
+
+    // 3) Complete setup: displays /admin/ login URL, omits /admin/setup and token
+    const completeOut = execFileSync(
+      process.execPath,
+      [cliEntry, 'install', '--yes', '--dir', installDir],
+      { env: { ...baseEnv, MOCK_INSTALLED: 'true' }, encoding: 'utf8' },
+    );
+    assert.ok(completeOut.includes('http://localhost:7777/admin/'));
+    assert.ok(!completeOut.includes('http://localhost:7777/admin/setup'));
+    assert.ok(!completeOut.includes(token));
+
+    // 4) Interactive PTY with --yes (without --non-interactive): reveals existing token when installed=false
+    const ptyOut = execFileSync(
+      'python3',
+      [
+        '-c',
+        `import pty, os, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+  os.execv(sys.argv[1], sys.argv[1:])
+chunks = []
+while True:
+  r, _, _ = select.select([fd], [], [], 10)
+  if not r:
+    break
+  try:
+    data = os.read(fd, 4096)
+    if not data:
+      break
+    chunks.append(data)
+  except OSError:
+    break
+os.waitpid(pid, 0)
+sys.stdout.buffer.write(b''.join(chunks))
+`,
+        process.execPath,
+        cliEntry,
+        'install',
+        '--yes',
+        '--dir',
+        installDir,
+      ],
+      { env: baseEnv, encoding: 'utf8' },
+    );
+    assert.ok(ptyOut.includes('8/8 healthy'));
+    assert.ok(ptyOut.includes(token));
+
+    // 5) Interactive PTY with --yes --non-interactive: NEVER reveals token
+    const ptyNonIntOut = execFileSync(
+      'python3',
+      [
+        '-c',
+        `import pty, os, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+  os.execv(sys.argv[1], sys.argv[1:])
+chunks = []
+while True:
+  r, _, _ = select.select([fd], [], [], 10)
+  if not r:
+    break
+  try:
+    data = os.read(fd, 4096)
+    if not data:
+      break
+    chunks.append(data)
+  except OSError:
+    break
+os.waitpid(pid, 0)
+sys.stdout.buffer.write(b''.join(chunks))
+`,
+        process.execPath,
+        cliEntry,
+        'install',
+        '--yes',
+        '--non-interactive',
+        '--dir',
+        installDir,
+      ],
+      { env: baseEnv, encoding: 'utf8' },
+    );
+    assert.ok(ptyNonIntOut.includes('8/8 healthy'));
+    assert.ok(!ptyNonIntOut.includes(token));
+
+    // 6) Token in .env was never regenerated or altered across all runs
+    const finalEnv = fs.readFileSync(path.join(installDir, '.env'), 'utf8');
+    assert.ok(finalEnv.includes(`VIBRESS_SETUP_TOKEN=${token}`));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

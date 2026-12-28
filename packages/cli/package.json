@@ -1,6 +1,6 @@
 {
   "name": "@vibress/cli",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Official operator CLI for installing and managing self-hosted Vibress deployments",
   "license": "MIT",
   "type": "module",
