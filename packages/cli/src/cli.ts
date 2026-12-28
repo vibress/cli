@@ -32,7 +32,7 @@ function readCliVersion(): string {
   } catch {
     // fallback if package.json is absent in a minimal invocation
   }
-  return '0.2.2';
+  return '0.2.3';
 }
 
 function isValidPort(raw: string): boolean {
@@ -303,6 +303,107 @@ function waitForInstallReadiness(installDir: string, siteUrl: string, projectNam
     sleepMs(2000);
   }
   return { ready: false, healthy: lastHealthy, total: lastTotal, failedChecks: lastFailed, setupState: 'unknown' };
+}
+
+interface FinalizeInstallOptions {
+  installDir: string;
+  locale: CliLocale;
+  json: boolean;
+  nonInteractive: boolean;
+  projectName: string;
+  selectedPort: string;
+  effectiveSiteUrl: string;
+  coreVersion?: string | undefined;
+  revision?: string | undefined;
+  emit: (payload: Record<string, unknown>, text: string) => void;
+}
+
+export function finalizeInstallation(opts: FinalizeInstallOptions): number {
+  const {
+    installDir,
+    locale,
+    json,
+    nonInteractive,
+    projectName,
+    selectedPort,
+    effectiveSiteUrl,
+    coreVersion,
+    revision,
+    emit,
+  } = opts;
+
+  const hasCompose = hasInstallFiles(installDir);
+  let setupState: 'incomplete' | 'complete' | 'unknown' = 'unknown';
+  let healthyCount = 0;
+  let totalCount = 0;
+  if (hasCompose) {
+    if (!json) console.log(`${t(locale, 'installReadinessWaiting')}...`);
+    const readiness = waitForInstallReadiness(installDir, effectiveSiteUrl, projectName, selectedPort);
+    if (!readiness.ready) {
+      console.error(`${t(locale, 'installReadinessTimeout')} (${readiness.failedChecks.join(', ')})`);
+      return EXIT_ERROR;
+    }
+    setupState = readiness.setupState;
+    healthyCount = readiness.healthy;
+    totalCount = readiness.total;
+    if (!json) console.log(t(locale, 'installReadinessReady'));
+  }
+
+  const baseUrl = effectiveSiteUrl.replace(/\/+$/, '');
+  const adminDashboardUrl = `${baseUrl}/admin/`;
+  const adminSetupUrl = `${baseUrl}/admin/setup`;
+  const lines = [
+    '',
+    t(locale, 'installComplete'),
+    '',
+    ...(coreVersion ? [`${t(locale, 'installCoreVersionLabel')}: ${coreVersion}`] : []),
+    ...(totalCount > 0 ? [`${t(locale, 'installServicesLabel')}: ${healthyCount}/${totalCount} healthy`] : []),
+    `${t(locale, 'installDirLabel')}: ${installDir}`,
+    '',
+    `${t(locale, 'installWebsiteUrl')}:`,
+    baseUrl,
+    '',
+    `${t(locale, 'installAdminDashboardUrl')}:`,
+    adminDashboardUrl,
+  ];
+  if (setupState === 'incomplete') {
+    lines.push('', `${t(locale, 'installAdminSetupUrl')}:`, adminSetupUrl);
+    lines.push('', t(locale, 'installNextStep'));
+    lines.push(`${t(locale, 'installSetupKeyHint')} vibress setup-token --dir "${installDir}"`);
+  } else if (setupState === 'complete') {
+    lines.push('', t(locale, 'installSetupAlreadyComplete'));
+  } else {
+    lines.push('', t(locale, 'installSetupStatusUnknown'));
+  }
+  emit(
+    {
+      ok: true,
+      ready: true,
+      setupState,
+      ...(coreVersion ? { version: coreVersion } : {}),
+      ...(revision ? { revision } : {}),
+      installDir,
+      projectName,
+      servicesHealthy: healthyCount,
+      servicesTotal: totalCount,
+      port: selectedPort,
+      siteUrl: baseUrl,
+      adminDashboardUrl,
+      ...(setupState === 'incomplete' ? { adminSetupUrl } : {}),
+    },
+    lines.join('\n'),
+  );
+  // Distinguish --yes from --non-interactive: reveal existing token ONLY when
+  // setup is confirmed incomplete, not in JSON/CI/non-interactive/redirected output.
+  if (setupState === 'incomplete' && !json && !nonInteractive && isInteractiveLocalTty()) {
+    const token = readSetupToken(installDir);
+    if (token) {
+      console.log('');
+      console.log(t(locale, 'installSetupKeyHeader'));
+      console.log(token);
+    }
+  }
+  return EXIT_OK;
 }
 
 function isUnsafeInstallDir(targetDir: string): boolean {
@@ -903,7 +1004,26 @@ export function runCli(argv: string[]): number {
               env: { ...process.env, COMPOSE_PROJECT_NAME: projectName },
               stdio: 'inherit',
             });
-            return EXIT_OK;
+            persistEnvKeys(installDir, {
+              COMPOSE_PROJECT_NAME: projectName,
+              ...(explicitPort ? { VIBRESS_PORT: explicitPort } : {}),
+            }, true);
+            const selectedPort = resolveGatewayPort(installDir, explicitPort);
+            const finalSiteUrl = resolveEffectiveSiteUrl(installDir, explicitSiteUrl, selectedPort);
+            const envPath = path.join(installDir, '.env');
+            const envMap = isRegularNonSymlinkFile(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
+            const detectedVersion = envMap.VIBRESS_VERSION?.trim() || undefined;
+            return finalizeInstallation({
+              installDir,
+              locale,
+              json,
+              nonInteractive,
+              projectName,
+              selectedPort,
+              effectiveSiteUrl: finalSiteUrl,
+              coreVersion: detectedVersion,
+              emit,
+            });
           });
         }
 
@@ -1146,78 +1266,18 @@ export function runCli(argv: string[]): number {
               VIBRESS_PORT: selectedPort,
             }, true);
 
-            const hasCompose =
-              fs.existsSync(path.join(installDir, 'compose.dist.yml')) ||
-              fs.existsSync(path.join(installDir, 'compose.prod.yml'));
-            let setupState: 'incomplete' | 'complete' | 'unknown' = 'unknown';
-            let healthyCount = 0;
-            let totalCount = 0;
-            if (hasCompose) {
-              if (!json) console.log(`${t(locale, 'installReadinessWaiting')}...`);
-              const readiness = waitForInstallReadiness(installDir, effectiveSiteUrl, projectName, selectedPort);
-              if (!readiness.ready) {
-                console.error(`${t(locale, 'installReadinessTimeout')} (${readiness.failedChecks.join(', ')})`);
-                return EXIT_ERROR;
-              }
-              setupState = readiness.setupState;
-              healthyCount = readiness.healthy;
-              totalCount = readiness.total;
-              if (!json) console.log(t(locale, 'installReadinessReady'));
-            }
-
-            const baseUrl = effectiveSiteUrl.replace(/\/+$/, '');
-            const adminDashboardUrl = `${baseUrl}/admin/`;
-            const adminSetupUrl = `${baseUrl}/admin/setup`;
-            const lines = [
-              '',
-              t(locale, 'installComplete'),
-              '',
-              `${t(locale, 'installCoreVersionLabel')}: ${coreVersion}`,
-              ...(totalCount > 0 ? [`${t(locale, 'installServicesLabel')}: ${healthyCount}/${totalCount} healthy`] : []),
-              `${t(locale, 'installDirLabel')}: ${installDir}`,
-              '',
-              `${t(locale, 'installWebsiteUrl')}:`,
-              baseUrl,
-              '',
-              `${t(locale, 'installAdminDashboardUrl')}:`,
-              adminDashboardUrl,
-              '',
-              `${t(locale, 'installAdminSetupUrl')}:`,
-              adminSetupUrl,
-            ];
-            if (setupState === 'incomplete') {
-              lines.push('', t(locale, 'installNextStep'));
-              lines.push(`${t(locale, 'installSetupKeyHint')} vibress setup-token --dir "${installDir}"`);
-            } else if (setupState === 'complete') {
-              lines.push('', t(locale, 'installSetupAlreadyComplete'));
-            }
-            emit(
-              {
-                ok: true,
-                ready: true,
-                setupState,
-                version: coreVersion,
-                revision,
-                installDir,
-                projectName,
-                servicesHealthy: healthyCount,
-                servicesTotal: totalCount,
-                port: selectedPort,
-                siteUrl: baseUrl,
-                adminDashboardUrl,
-                adminSetupUrl,
-              },
-              lines.join('\n'),
-            );
-            if (setupState === 'incomplete' && !json && !nonInteractive && isInteractiveLocalTty()) {
-              const token = readSetupToken(installDir);
-              if (token) {
-                console.log('');
-                console.log(t(locale, 'installSetupKeyHeader'));
-                console.log(token);
-              }
-            }
-            return EXIT_OK;
+            return finalizeInstallation({
+              installDir,
+              locale,
+              json,
+              nonInteractive,
+              projectName,
+              selectedPort,
+              effectiveSiteUrl,
+              coreVersion,
+              revision,
+              emit,
+            });
           }, cleanupTemp);
         } finally {
           process.off('SIGINT', onSigint);
