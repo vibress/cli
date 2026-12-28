@@ -337,10 +337,15 @@ test('fresh-host install integrates vibress/installer prepare-only and full exec
     assert.ok(prepArgs.includes(sha));
     assert.equal(fs.existsSync(bootLog), false);
 
-    // 2. Full non-interactive install runs bootstrap-install.sh with pinned args
+    // 2. Full non-interactive install runs bootstrap-install.sh with pinned args on an isolated free port
+    const freePort = execFileSync(
+      process.execPath,
+      ['-e', "const n=require('node:net');const s=n.createServer();s.listen(0,'0.0.0.0',()=>{console.log(s.address().port);s.close();});"],
+      { encoding: 'utf8' },
+    ).trim();
     assert.equal(
       runCli([
-        'install', '--dir', installDir, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha,
+        'install', '--dir', installDir, '--port', freePort, '--version', '0.2.0', '--revision', rev, '--descriptor-sha256', sha,
         '--installer-dir', installerDir, '--site-url', 'https://cms.example.org', '--non-interactive', '--json',
       ]),
       EXIT_OK,

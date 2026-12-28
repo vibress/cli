@@ -192,6 +192,8 @@ jobs:
         with:
           node-version: '24.22.3'
           registry-url: 'https://registry.npmjs.org'
+      - name: Pin npm CLI 11.21.3 for OIDC Trusted Publishing and dist-tag promotion
+        run: npm install -g npm@11.21.3
       - name: Verify npm CLI version for OIDC Trusted Publishing
         env:
           INPUT_ACTION: ${{ inputs.action }}
@@ -203,9 +205,11 @@ jobs:
             const [maj, min, pat] = v.split(".").map(Number);
             const gte = (M, m, p) => maj > M || (maj === M && (min > m || (min === m && pat >= p)));
             if (action === "promote") {
-              const ok = gte(11, 21, 0) || gte(12, 2, 0);
+              const ok11 = maj === 11 && (min > 21 || (min === 21 && pat >= 0));
+              const ok12 = gte(12, 2, 0);
+              const ok = ok11 || ok12;
               if (!ok) {
-                throw new Error(`npm ${v} does not support OIDC dist-tag promotion (requires >= 11.21.0 or >= 12.2.0, plus npmjs.com Trusted Publisher "Allow npm dist-tag" opt-in)`);
+                throw new Error(`npm ${v} does not support OIDC dist-tag promotion (requires 11.21.0+ within 11.x or >= 12.2.0; 12.0.x/12.1.x unsupported, plus npmjs.com Trusted Publisher "Allow npm dist-tag" opt-in)`);
               }
             } else {
               if (!gte(11, 5, 1)) {
