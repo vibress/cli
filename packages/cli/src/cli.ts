@@ -524,7 +524,7 @@ export function runCli(argv: string[]): number {
           const template = fs.existsSync(examplePath) ? parseEnvFile(fs.readFileSync(examplePath, 'utf8')) : {};
           const siteUrl = typeof values['site-url'] === 'string'
             ? values['site-url']
-            : existing.SITE_URL ?? resolveEffectiveSiteUrl(installDir);
+            : existing.SITE_URL ?? resolveEffectiveSiteUrl(installDir, undefined, explicitPort);
           if (!isValidSiteUrl(siteUrl)) {
             console.error(t(locale, 'installInvalidSiteUrl'));
             return EXIT_USAGE;
@@ -536,6 +536,7 @@ export function runCli(argv: string[]): number {
             SITE_URL: siteUrl,
             ADMIN_ORIGIN: existing.ADMIN_ORIGIN ?? siteUrl,
             PORTAL_ORIGIN: existing.PORTAL_ORIGIN ?? siteUrl,
+            ...(explicitPort !== undefined && !existing.VIBRESS_PORT ? { VIBRESS_PORT: explicitPort } : {}),
             POSTGRES_PASSWORD: existing.POSTGRES_PASSWORD || randomBytes(24).toString('hex'),
             POSTGRES_APP_PASSWORD: existing.POSTGRES_APP_PASSWORD || randomBytes(24).toString('hex'),
             POSTGRES_WORKER_PASSWORD: existing.POSTGRES_WORKER_PASSWORD || randomBytes(24).toString('hex'),
@@ -847,8 +848,35 @@ export function runCli(argv: string[]): number {
         }
 
         if (!prepareOnly) {
+          if (isUnsafeInstallDir(installDir) && !yes) {
+            console.error(t(locale, 'installUnsafeDirWarning'));
+            return EXIT_USAGE;
+          }
           const deny = requireConfirmation(locale, yes || nonInteractive, nonInteractive, 'installConfirmPrompt', 'installConfirmRequired');
           if (deny !== null) return deny;
+        }
+
+        const hasExistingInstall =
+          fs.existsSync(path.join(installDir, 'compose.dist.yml')) ||
+          fs.existsSync(path.join(installDir, 'compose.prod.yml'));
+        let selectedPort = resolveGatewayPort(installDir, explicitPort);
+        if (!prepareOnly && !hasExistingInstall && !isPortAvailable(selectedPort)) {
+          const alt = findNextAvailablePort(Number(selectedPort));
+          if (isInteractiveLocalTty() && !nonInteractive && alt) {
+            process.stderr.write(`${t(locale, 'installPortBusy')}: ${selectedPort}. ${t(locale, 'installPortPrompt')} [${alt}]: `);
+            const buf = Buffer.alloc(32);
+            const bytes = fs.readSync(0, buf, 0, buf.length, null);
+            const input = buf.subarray(0, bytes).toString('utf8').trim();
+            const chosen = input || alt;
+            if (!isValidPort(chosen) || !isPortAvailable(chosen)) {
+              console.error(`${t(locale, 'installPortBusy')}: ${chosen}. ${t(locale, 'installPortBusyHint')}`);
+              return EXIT_PREFLIGHT;
+            }
+            selectedPort = chosen;
+          } else {
+            console.error(`${t(locale, 'installPortBusy')}: ${selectedPort}. ${t(locale, 'installPortBusyHint')}`);
+            return EXIT_PREFLIGHT;
+          }
         }
 
         let createdTempParent: string | null = null;
@@ -935,34 +963,6 @@ export function runCli(argv: string[]): number {
           ensureInstallDir(installDir);
           process.off('SIGINT', onSigint);
           process.off('SIGTERM', onSigterm);
-          if (!prepareOnly && isUnsafeInstallDir(installDir) && !yes) {
-            console.error(t(locale, 'installUnsafeDirWarning'));
-            return EXIT_USAGE;
-          }
-
-          const hasExistingInstall =
-            fs.existsSync(path.join(installDir, 'compose.dist.yml')) ||
-            fs.existsSync(path.join(installDir, 'compose.prod.yml'));
-          let selectedPort = resolveGatewayPort(installDir, explicitPort);
-          if (!prepareOnly && !hasExistingInstall && !isPortAvailable(selectedPort)) {
-            const alt = findNextAvailablePort(Number(selectedPort));
-            if (isInteractiveLocalTty() && !nonInteractive && alt) {
-              process.stderr.write(`${t(locale, 'installPortBusy')}: ${selectedPort}. ${t(locale, 'installPortPrompt')} [${alt}]: `);
-              const buf = Buffer.alloc(32);
-              const bytes = fs.readSync(0, buf, 0, buf.length, null);
-              const input = buf.subarray(0, bytes).toString('utf8').trim();
-              const chosen = input || alt;
-              if (!isValidPort(chosen) || !isPortAvailable(chosen)) {
-                console.error(`${t(locale, 'installPortBusy')}: ${chosen}. ${t(locale, 'installPortBusyHint')}`);
-                return EXIT_PREFLIGHT;
-              }
-              selectedPort = chosen;
-            } else {
-              console.error(`${t(locale, 'installPortBusy')}: ${selectedPort}. ${t(locale, 'installPortBusyHint')}`);
-              return EXIT_PREFLIGHT;
-            }
-          }
-
           return withLock(installDir, 'install', () => {
             const effectiveSiteUrl = resolveEffectiveSiteUrl(installDir, siteUrl, selectedPort);
             const coreArgs = [
